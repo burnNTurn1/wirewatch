@@ -100,6 +100,7 @@
   "Reset storm": "Reset storm",
   "Retry": "Retry",
   "Review after scan": "Review after scan",
+  "Reviewing locally with %1… (%2 tokens)": "Reviewing locally with %1… (%2 tokens)",
   "Reviewing recorded traffic digest locally with %1…": "Reviewing recorded traffic digest locally with %1…",
   "SYN flood": "SYN flood",
   "Scanning · %1": "Scanning · %1",

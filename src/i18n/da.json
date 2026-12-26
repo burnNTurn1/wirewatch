@@ -100,6 +100,7 @@
   "Reset storm": "Nulstillingsstorm",
   "Retry": "Prøv igen",
   "Review after scan": "Gennemgå efter scanning",
+  "Reviewing locally with %1… (%2 tokens)": "Gennemgår lokalt med %1… (%2 tokens)",
   "Reviewing recorded traffic digest locally with %1…": "Gennemgår optaget trafikoversigt lokalt med %1…",
   "SYN flood": "SYN-oversvømmelse",
   "Scanning · %1": "Scanner · %1",

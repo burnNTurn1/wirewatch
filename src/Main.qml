@@ -937,7 +937,9 @@ ApplicationWindow {
                                                 Label {
                                                     Layout.fillWidth: true
                                                     wrapMode: Text.Wrap
-                                                    text: qsTr("Reviewing recorded traffic digest locally with %1…").arg(backend.selectedModel)
+                                                    text: backend.aiTokensGenerated > 0
+                                                        ? qsTr("Reviewing locally with %1… (%2 tokens)").arg(backend.selectedModel).arg(win.formatInteger(backend.aiTokensGenerated))
+                                                        : qsTr("Reviewing recorded traffic digest locally with %1…").arg(backend.selectedModel)
                                                 }
                                             }
 

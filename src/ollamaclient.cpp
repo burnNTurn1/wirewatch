@@ -176,37 +176,61 @@ void OllamaClient::analyzeSession(const QString &model, const QJsonObject &sessi
         "(2) rare_or_notable_dns and top_dns_queries (DGA/random domains, dynamic DNS, strange TLDs, tunneling, odd lookups); "
         "(3) timeline buckets (sudden bursts of new connections, unique hosts, resets, or off-hours spikes); "
         "(4) arp_summary, icmp_summary, and top_hosts. "
-        "Report every new abnormality you discover yourself in discovered_anomalies (with concrete src_ip, dst_ip, protocol, "
-        "dst_port, reason, and recommendation). Do not duplicate items already in flagged_anomalies. "
-        "Separately, evaluate every ID in flagged_anomalies inside anomaly_reviews, marking benign desktop traffic "
+        "Report up to 8 of the most significant new abnormalities you discover yourself in discovered_anomalies "
+        "(with concrete src_ip, dst_ip, protocol, dst_port, reason, and recommendation). Do not duplicate flagged_anomalies. "
+        "Separately, evaluate flagged_anomalies inside anomaly_reviews, marking benign desktop traffic "
         "(browser QUIC, CDN updates, mDNS, NTP) as benign and real threats as suspicious or malicious. "
+        "Keep every summary, reason, and recommendation concise (1-2 short sentences). "
         "Respond ONLY with valid JSON matching the schema.");
 
     const QString userPrompt = QStringLiteral("Recorded network telemetry digest:\n")
         + QString::fromUtf8(QJsonDocument(sessionDigest).toJson(QJsonDocument::Compact));
 
+    // Size num_ctx to fit the actual prompt + output headroom without wasting VRAM on a huge KV cache.
+    const int estimatedTokens = static_cast<int>((systemPrompt.size() + userPrompt.size()) / 3) + 2048;
+    int numCtx = 4096;
+    if (estimatedTokens > 12288)
+        numCtx = 16384;
+    else if (estimatedTokens > 8192)
+        numCtx = 12288;
+    else if (estimatedTokens > 4096)
+        numCtx = 8192;
+
     QJsonObject payload;
     payload.insert(QStringLiteral("model"), model);
-    payload.insert(QStringLiteral("stream"), false);
+    // Stream NDJSON chunks so Qt sees live bytes during slow CPU/GPU generation and never times out mid-reply.
+    payload.insert(QStringLiteral("stream"), true);
     payload.insert(QStringLiteral("think"), false);
     payload.insert(QStringLiteral("format"), buildResponseSchema());
-    // Request a 32K context window so Ollama never silently truncates a 2-hour flow/DNS digest.
     payload.insert(QStringLiteral("options"), QJsonObject{
         {QStringLiteral("temperature"), 0.2},
-        {QStringLiteral("num_ctx"), 32768},
+        {QStringLiteral("num_ctx"), numCtx},
+        {QStringLiteral("num_predict"), 1400},
     });
     payload.insert(QStringLiteral("messages"), QJsonArray{
         QJsonObject{{QStringLiteral("role"), QStringLiteral("system")}, {QStringLiteral("content"), systemPrompt}},
         QJsonObject{{QStringLiteral("role"), QStringLiteral("user")}, {QStringLiteral("content"), userPrompt}},
     });
 
+    m_streamBuffer.clear();
+    m_streamContent.clear();
+    m_streamError.clear();
+    m_streamTokens = 0;
+
     QUrl url = m_baseUrl;
     url.setPath(QStringLiteral("/api/chat"));
     QNetworkRequest req(url);
     req.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
+    // Per-chunk stall timeout (resets on every streamed token).
     req.setTransferTimeout(AnalysisTimeoutMs);
 
     m_analysisReply = m_nam.post(req, QJsonDocument(payload).toJson(QJsonDocument::Compact));
+    connect(m_analysisReply, &QNetworkReply::readyRead, this, [this, reply = m_analysisReply] {
+        if (!reply || m_analysisReply != reply)
+            return;
+        m_streamBuffer.append(reply->readAll());
+        processStreamBuffer();
+    });
     connect(m_analysisReply, &QNetworkReply::finished, this, [this, reply = m_analysisReply, model] {
         if (!reply)
             return;
@@ -221,28 +245,55 @@ void OllamaClient::analyzeSession(const QString &model, const QJsonObject &sessi
             return;
         }
 
-        const QByteArray raw = reply->readAll();
-        const QJsonDocument outer = QJsonDocument::fromJson(raw);
-        if (!outer.isObject()) {
-            emit analysisFailed(QStringLiteral("Unexpected response from local Ollama."));
+        m_streamBuffer.append(reply->readAll());
+        processStreamBuffer();
+        // Handle a trailing non-newline-terminated JSON object (e.g. non-streaming servers).
+        if (!m_streamBuffer.trimmed().isEmpty()) {
+            m_streamBuffer.append('\n');
+            processStreamBuffer();
+        }
+
+        if (!m_streamError.isEmpty()) {
+            emit analysisFailed(m_streamError);
             return;
         }
-        const QJsonObject outerObj = outer.object();
-        if (outerObj.contains(QStringLiteral("error"))) {
-            emit analysisFailed(outerObj.value(QStringLiteral("error")).toString());
-            return;
-        }
-        const QString content = outerObj.value(QStringLiteral("message")).toObject()
-            .value(QStringLiteral("content")).toString();
 
         OllamaReview review;
         QString parseErr;
-        if (!parseReviewJson(content, model, &review, &parseErr)) {
+        if (!parseReviewJson(m_streamContent, model, &review, &parseErr)) {
             emit analysisFailed(parseErr);
             return;
         }
         emit analysisFinished(review);
     });
+}
+
+void OllamaClient::processStreamBuffer() {
+    int nl = -1;
+    bool emittedProgress = false;
+    while ((nl = m_streamBuffer.indexOf('\n')) >= 0) {
+        const QByteArray line = m_streamBuffer.left(nl).trimmed();
+        m_streamBuffer.remove(0, nl + 1);
+        if (line.isEmpty())
+            continue;
+        const QJsonDocument doc = QJsonDocument::fromJson(line);
+        if (!doc.isObject())
+            continue;
+        const QJsonObject obj = doc.object();
+        if (obj.contains(QStringLiteral("error"))) {
+            m_streamError = obj.value(QStringLiteral("error")).toString();
+            continue;
+        }
+        const QString piece = obj.value(QStringLiteral("message")).toObject()
+            .value(QStringLiteral("content")).toString();
+        if (!piece.isEmpty()) {
+            m_streamContent.append(piece);
+            m_streamTokens += 1;
+            emittedProgress = true;
+        }
+    }
+    if (emittedProgress)
+        emit analysisProgress(m_streamTokens);
 }
 
 void OllamaClient::cancel() {

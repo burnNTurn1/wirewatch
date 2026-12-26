@@ -944,7 +944,7 @@ QJsonObject AnomalyEngine::buildSessionDigest(int plannedDurationSec) const {
         return (a.bytesOut + a.bytesIn) > (b.bytesOut + b.bytesIn);
     });
     QJsonArray topFlows;
-    for (int i = 0; i < std::min<int>(30, allFlows.size()); ++i)
+    for (int i = 0; i < std::min<int>(20, allFlows.size()); ++i)
         topFlows.append(flowToJson(allFlows[i]));
     digest.insert(QStringLiteral("top_flows"), topFlows);
 
@@ -958,7 +958,7 @@ QJsonObject AnomalyEngine::buildSessionDigest(int plannedDurationSec) const {
         return a.bytesOut > b.bytesOut;
     });
     QJsonArray asymFlows;
-    for (int i = 0; i < std::min<int>(15, uploadFlows.size()); ++i)
+    for (int i = 0; i < std::min<int>(10, uploadFlows.size()); ++i)
         asymFlows.append(flowToJson(uploadFlows[i]));
     digest.insert(QStringLiteral("asymmetric_upload_flows"), asymFlows);
 
@@ -974,7 +974,7 @@ QJsonObject AnomalyEngine::buildSessionDigest(int plannedDurationSec) const {
         return (a.bytesOut + a.bytesIn) > (b.bytesOut + b.bytesIn);
     });
     QJsonArray unusualPortFlows;
-    for (int i = 0; i < std::min<int>(25, oddFlows.size()); ++i)
+    for (int i = 0; i < std::min<int>(15, oddFlows.size()); ++i)
         unusualPortFlows.append(flowToJson(oddFlows[i]));
     digest.insert(QStringLiteral("unusual_port_flows"), unusualPortFlows);
 
@@ -1010,7 +1010,7 @@ QJsonObject AnomalyEngine::buildSessionDigest(int plannedDurationSec) const {
         return a.domain < b.domain;
     });
     QJsonArray rareDns;
-    for (int i = 0; i < std::min<int>(60, notableDns.size()); ++i) {
+    for (int i = 0; i < std::min<int>(35, notableDns.size()); ++i) {
         const DnsDomainStats &ds = notableDns[i];
         rareDns.append(QJsonObject{
             {QStringLiteral("domain"), ds.domain},
@@ -1072,11 +1072,24 @@ QJsonObject AnomalyEngine::buildSessionDigest(int plannedDurationSec) const {
         icmpSummary.insert(it.key(), it.value());
     digest.insert(QStringLiteral("icmp_summary"), icmpSummary);
 
-    // 6. Deterministic heuristic hints (supplementary signals for the LLM to corroborate or dismiss).
-    QJsonArray anomalies;
+    // 6. Deterministic heuristic hints (capped to top 20 highest-severity items for fast LLM evaluation).
+    QList<const AnomalyRecord *> ruleHints;
     for (const AnomalyRecord &rec : m_anomalies) {
         if (!rec.dismissed && !rec.aiDetected)
-            anomalies.append(rec.toJson());
+            ruleHints.append(&rec);
+    }
+    std::sort(ruleHints.begin(), ruleHints.end(), [](const AnomalyRecord *a, const AnomalyRecord *b) {
+        auto rank = [](const QString &s) { return s == QStringLiteral("high") ? 0 : (s == QStringLiteral("medium") ? 1 : 2); };
+        if (rank(a->severity) != rank(b->severity))
+            return rank(a->severity) < rank(b->severity);
+        return a->hitCount > b->hitCount;
+    });
+    QJsonArray anomalies;
+    for (int i = 0; i < std::min<int>(20, ruleHints.size()); ++i) {
+        QJsonObject obj = ruleHints[i]->toJson();
+        if (ruleHints[i]->evidence.size() > 3)
+            obj.insert(QStringLiteral("evidence"), QJsonArray::fromStringList(ruleHints[i]->evidence.mid(0, 3)));
+        anomalies.append(obj);
     }
     digest.insert(QStringLiteral("flagged_anomalies"), anomalies);
     return digest;

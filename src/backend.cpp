@@ -86,6 +86,13 @@ Backend::Backend(QObject *parent, const QUrl &ollamaUrl, FilePicker *filePicker,
         emit aiChanged();
     });
 
+    connect(&m_ollama, &OllamaClient::analysisProgress, this, [this](int tokens) {
+        if (m_aiTokensGenerated != tokens) {
+            m_aiTokensGenerated = tokens;
+            emit aiChanged();
+        }
+    });
+
     connect(&m_ollama, &OllamaClient::analysisFinished, this, [this](const OllamaReview &review) {
         m_aiModelUsed = review.model;
         m_aiVerdict = review.overallVerdict;
@@ -602,6 +609,7 @@ void Backend::analyzeWithLocalAi() {
     }
 
     m_aiError.clear();
+    m_aiTokensGenerated = 0;
     m_ollama.analyzeSession(m_selectedModel, m_engine.buildSessionDigest(plannedDurationSeconds()));
     emit aiChanged();
 }
@@ -728,6 +736,7 @@ void Backend::clearAiReview() {
     m_aiAdditionalFindings.clear();
     m_aiError.clear();
     m_aiModelUsed.clear();
+    m_aiTokensGenerated = 0;
     emit aiChanged();
 }
 

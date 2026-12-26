@@ -302,7 +302,10 @@ class FakeOllamaServer : public QObject {
 public:
     QTcpServer server;
     QByteArray tagsJson = R"({"models":[{"name":"qwen3:4b-gpu"},{"name":"qwen3.5:9b"}]})";
-    QByteArray chatJson = R"({"message":{"role":"assistant","content":"{\"overall_verdict\":\"suspicious\",\"confidence\":\"high\",\"summary\":\"Detected active port scanning and an unexplained outbound upload on port 8888.\",\"anomaly_reviews\":[{\"id\":\"A-001\",\"verdict\":\"malicious\",\"reason\":\"Sequential SYN probes across 18 ports indicate active reconnaissance.\",\"recommendation\":\"Block source host 198.51.100.42 at the firewall.\"}],\"discovered_anomalies\":[{\"title\":\"Asymmetric upload to unknown port 8888\",\"severity\":\"high\",\"verdict\":\"suspicious\",\"src_ip\":\"192.0.2.15\",\"dst_ip\":\"203.0.113.88\",\"protocol\":\"TCP\",\"dst_port\":8888,\"reason\":\"Steady 120 KB outbound upload with minimal response on non-standard port 8888.\",\"recommendation\":\"Inspect which local process opened TCP port 8888 to 203.0.113.88.\"}]}"}})";
+    QByteArray chatJson =
+        QByteArray("{\"message\":{\"role\":\"assistant\",\"content\":\"{\\\"overall_verdict\\\":\\\"suspicious\\\",\\\"confidence\\\":\\\"high\\\",\\\"summary\\\":\\\"Detected active port scanning and an unexplained outbound upload on port 8888.\\\",\"},\"done\":false}\n")
+        + QByteArray("{\"message\":{\"role\":\"assistant\",\"content\":\"\\\"anomaly_reviews\\\":[{\\\"id\\\":\\\"A-001\\\",\\\"verdict\\\":\\\"malicious\\\",\\\"reason\\\":\\\"Sequential SYN probes across 18 ports indicate active reconnaissance.\\\",\\\"recommendation\\\":\\\"Block source host 198.51.100.42 at the firewall.\\\"}],\"},\"done\":false}\n")
+        + QByteArray("{\"message\":{\"role\":\"assistant\",\"content\":\"\\\"discovered_anomalies\\\":[{\\\"title\\\":\\\"Asymmetric upload to unknown port 8888\\\",\\\"severity\\\":\\\"high\\\",\\\"verdict\\\":\\\"suspicious\\\",\\\"src_ip\\\":\\\"192.0.2.15\\\",\\\"dst_ip\\\":\\\"203.0.113.88\\\",\\\"protocol\\\":\\\"TCP\\\",\\\"dst_port\\\":8888,\\\"reason\\\":\\\"Steady 120 KB outbound upload with minimal response on non-standard port 8888.\\\",\\\"recommendation\\\":\\\"Inspect which local process opened TCP port 8888 to 203.0.113.88.\\\"}]}\"},\"done\":true}\n");
     QByteArray lastChatBody;
 
     bool start() {
@@ -639,11 +642,15 @@ private slots:
         QCOMPARE(backend.visibleAnomalies().at(1).toMap().value("aiDetected").toBool(), true);
         QCOMPARE(backend.visibleAnomalies().at(1).toMap().value("dstPort").toInt(), 8888);
 
-        // Verify the JSON sent to Ollama requested the local model with think=false and 32K num_ctx.
+        // Verify the JSON sent to Ollama requested streaming, think=false, dynamic num_ctx, and num_predict.
         const QJsonObject sent = QJsonDocument::fromJson(fake.lastChatBody).object();
         QCOMPARE(sent.value("model").toString(), QString("qwen3.5:9b"));
+        QCOMPARE(sent.value("stream").toBool(false), true);
         QCOMPARE(sent.value("think").toBool(true), false);
-        QCOMPARE(sent.value("options").toObject().value("num_ctx").toInt(), 32768);
+        QVERIFY(sent.value("options").toObject().value("num_ctx").toInt() >= 4096);
+        QVERIFY(sent.value("options").toObject().value("num_ctx").toInt() <= 16384);
+        QCOMPARE(sent.value("options").toObject().value("num_predict").toInt(), 1400);
+        QVERIFY(backend.aiTokensGenerated() >= 3);
 
         // Export full report atomically and verify it contains both digest and local AI review.
         const QString reportPath = dir.filePath("report.json");

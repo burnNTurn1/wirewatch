@@ -121,6 +121,7 @@
   "Reset storm": "عاصفة إعادة تعيين",
   "Retry": "إعادة المحاولة",
   "Review after scan": "مراجعة بعد الفحص",
+  "Reviewing locally with %1… (%2 tokens)": "تتم المراجعة محلياً باستخدام %1… (%2 رمزاً)",
   "Reviewing recorded traffic digest locally with %1…": "تتم مراجعة ملخص الحركة محلياً باستخدام %1…",
   "SYN flood": "إغراق SYN",
   "Scanning · %1": "جارٍ الفحص · %1",

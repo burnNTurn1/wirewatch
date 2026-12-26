@@ -59,12 +59,19 @@ public:
 
 signals:
     void modelsRefreshed(bool available, const QStringList &models, const QString &error);
+    void analysisProgress(int tokensGenerated);
     void analysisFinished(const OllamaReview &review);
     void analysisFailed(const QString &error);
 
 private:
+    void processStreamBuffer();
+
     QUrl m_baseUrl;
     QNetworkAccessManager m_nam;
     QPointer<QNetworkReply> m_tagsReply;
     QPointer<QNetworkReply> m_analysisReply;
+    QByteArray m_streamBuffer;
+    QString m_streamContent;
+    QString m_streamError;
+    int m_streamTokens = 0;
 };

@@ -69,6 +69,7 @@ class Backend : public QObject {
     Q_PROPERTY(QString selectedModel READ selectedModel NOTIFY aiChanged)
     Q_PROPERTY(bool autoReviewAfterScan READ autoReviewAfterScan NOTIFY aiChanged)
     Q_PROPERTY(bool aiBusy READ aiBusy NOTIFY aiChanged)
+    Q_PROPERTY(int aiTokensGenerated READ aiTokensGenerated NOTIFY aiChanged)
     Q_PROPERTY(QString aiVerdict READ aiVerdict NOTIFY aiChanged)
     Q_PROPERTY(QString aiConfidence READ aiConfidence NOTIFY aiChanged)
     Q_PROPERTY(QString aiSummary READ aiSummary NOTIFY aiChanged)
@@ -132,6 +133,7 @@ public:
     QString selectedModel() const { return m_selectedModel; }
     bool autoReviewAfterScan() const { return m_autoReviewAfterScan; }
     bool aiBusy() const { return m_ollama.isBusy(); }
+    int aiTokensGenerated() const { return m_aiTokensGenerated; }
     QString aiVerdict() const { return m_aiVerdict; }
     QString aiConfidence() const { return m_aiConfidence; }
     QString aiSummary() const { return m_aiSummary; }
@@ -235,6 +237,7 @@ private:
     QVariantList m_aiAdditionalFindings;
     QString m_aiError;
     QString m_aiModelUsed;
+    int m_aiTokensGenerated = 0;
 
     FilePicker *m_filePicker = nullptr;
 };
