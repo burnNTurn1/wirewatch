@@ -10,7 +10,7 @@
 namespace {
 
 constexpr int TagsTimeoutMs = 3000;
-// 9B models reviewing a full 2-hour telemetry digest can take a while on CPU or shared VRAM.
+// Per-chunk stall timeout while streaming tokens from local Ollama.
 constexpr int AnalysisTimeoutMs = 300000;
 
 QString normalizeVerdict(const QString &raw, const QStringList &allowed, const QString &fallback) {
@@ -43,6 +43,7 @@ QJsonObject buildResponseSchema() {
     discoveredItem.insert(QStringLiteral("type"), QStringLiteral("object"));
     discoveredItem.insert(QStringLiteral("properties"), QJsonObject{
         {QStringLiteral("title"), prop(QStringLiteral("string"))},
+        {QStringLiteral("category"), prop(QStringLiteral("string"), {QStringLiteral("intrusion"), QStringLiteral("privacy")})},
         {QStringLiteral("severity"), prop(QStringLiteral("string"), {QStringLiteral("high"), QStringLiteral("medium"), QStringLiteral("low")})},
         {QStringLiteral("verdict"), prop(QStringLiteral("string"), {QStringLiteral("suspicious"), QStringLiteral("malicious")})},
         {QStringLiteral("src_ip"), prop(QStringLiteral("string"))},
@@ -53,9 +54,28 @@ QJsonObject buildResponseSchema() {
         {QStringLiteral("recommendation"), prop(QStringLiteral("string"))},
     });
     discoveredItem.insert(QStringLiteral("required"), QJsonArray{
-        QStringLiteral("title"), QStringLiteral("severity"), QStringLiteral("verdict"),
+        QStringLiteral("title"), QStringLiteral("category"), QStringLiteral("severity"), QStringLiteral("verdict"),
         QStringLiteral("src_ip"), QStringLiteral("dst_ip"), QStringLiteral("protocol"),
         QStringLiteral("dst_port"), QStringLiteral("reason"), QStringLiteral("recommendation")
+    });
+
+    QJsonObject deviceItem;
+    deviceItem.insert(QStringLiteral("type"), QStringLiteral("object"));
+    deviceItem.insert(QStringLiteral("properties"), QJsonObject{
+        {QStringLiteral("ip"), prop(QStringLiteral("string"))},
+        {QStringLiteral("device_type"), prop(QStringLiteral("string"))},
+        {QStringLiteral("category"), prop(QStringLiteral("string"), {
+            QStringLiteral("router"), QStringLiteral("computer"), QStringLiteral("phone"),
+            QStringLiteral("tv"), QStringLiteral("iot"), QStringLiteral("printer"),
+            QStringLiteral("server"), QStringLiteral("unknown")
+        })},
+        {QStringLiteral("confidence"), prop(QStringLiteral("string"), {QStringLiteral("high"), QStringLiteral("medium"), QStringLiteral("low")})},
+        {QStringLiteral("reasoning"), prop(QStringLiteral("string"))},
+        {QStringLiteral("data_risk"), prop(QStringLiteral("string"), {QStringLiteral("normal"), QStringLiteral("chatty_vendor"), QStringLiteral("suspicious")})},
+    });
+    deviceItem.insert(QStringLiteral("required"), QJsonArray{
+        QStringLiteral("ip"), QStringLiteral("device_type"), QStringLiteral("category"),
+        QStringLiteral("confidence"), QStringLiteral("reasoning"), QStringLiteral("data_risk")
     });
 
     QJsonObject schema;
@@ -64,12 +84,13 @@ QJsonObject buildResponseSchema() {
         {QStringLiteral("overall_verdict"), prop(QStringLiteral("string"), {QStringLiteral("normal"), QStringLiteral("suspicious"), QStringLiteral("high_risk")})},
         {QStringLiteral("confidence"), prop(QStringLiteral("string"), {QStringLiteral("low"), QStringLiteral("medium"), QStringLiteral("high")})},
         {QStringLiteral("summary"), prop(QStringLiteral("string"))},
+        {QStringLiteral("device_guesses"), QJsonObject{{QStringLiteral("type"), QStringLiteral("array")}, {QStringLiteral("items"), deviceItem}}},
         {QStringLiteral("anomaly_reviews"), QJsonObject{{QStringLiteral("type"), QStringLiteral("array")}, {QStringLiteral("items"), reviewItem}}},
         {QStringLiteral("discovered_anomalies"), QJsonObject{{QStringLiteral("type"), QStringLiteral("array")}, {QStringLiteral("items"), discoveredItem}}},
     });
     schema.insert(QStringLiteral("required"), QJsonArray{
         QStringLiteral("overall_verdict"), QStringLiteral("confidence"), QStringLiteral("summary"),
-        QStringLiteral("anomaly_reviews"), QStringLiteral("discovered_anomalies")
+        QStringLiteral("device_guesses"), QStringLiteral("anomaly_reviews"), QStringLiteral("discovered_anomalies")
     });
     return schema;
 }
@@ -167,27 +188,27 @@ void OllamaClient::analyzeSession(const QString &model, const QJsonObject &sessi
     cancel();
 
     const QString systemPrompt = QStringLiteral(
-        "You are a local network security analyst running completely offline on the user's machine. "
-        "Your primary job is to independently identify ANY abnormal, suspicious, or unexpected network behavior "
-        "in the recorded session telemetry — do NOT merely rely on the rule-based hints in flagged_anomalies. "
-        "Carefully examine: "
-        "(1) top_flows, asymmetric_upload_flows (slow/steady data exfiltration where bytes_out >> bytes_in), "
-        "and unusual_port_flows (non-standard outbound/inbound ports, slow scans, unexpected services); "
-        "(2) rare_or_notable_dns and top_dns_queries (DGA/random domains, dynamic DNS, strange TLDs, tunneling, odd lookups); "
-        "(3) timeline buckets (sudden bursts of new connections, unique hosts, resets, or off-hours spikes); "
-        "(4) arp_summary, icmp_summary, and top_hosts. "
-        "Report up to 8 of the most significant new abnormalities you discover yourself in discovered_anomalies "
-        "(with concrete src_ip, dst_ip, protocol, dst_port, reason, and recommendation). Do not duplicate flagged_anomalies. "
-        "Separately, evaluate flagged_anomalies inside anomaly_reviews, marking benign desktop traffic "
-        "(browser QUIC, CDN updates, mDNS, NTP) as benign and real threats as suspicious or malicious. "
-        "Keep every summary, reason, and recommendation concise (1-2 short sentences). "
-        "Respond ONLY with valid JSON matching the schema.");
+        "You are a local network security and privacy analyst running completely offline on the user's machine. "
+        "You have three jobs using the recorded telemetry digest:\n"
+        "1. DEVICE IDENTIFICATION (device_guesses): For each host in lan_devices, guess what kind of device it is "
+        "(e.g. 'Home Router', 'Apple MacBook', 'iPhone', 'Roku Smart TV', 'Linux Workstation', 'IoT Sensor') using its "
+        "OUI vendor, MAC privacy flag, DHCP hostname/vendor, TTL OS hint, mDNS services, DNS/TLS SNI domains, and ports. "
+        "Rate its data_risk as normal, chatty_vendor (excessive commercial telemetry/tracking), or suspicious.\n"
+        "2. INDEPENDENT ABNORMALITY DISCOVERY (discovered_anomalies): Do NOT merely repeat flagged_anomalies. "
+        "Scrutinize lan_devices, top_flows, asymmetric_upload_flows, unusual_port_flows, rare_or_notable_dns, and timeline for BOTH:\n"
+        "   - category='intrusion': slow port probes, data exfiltration, C2/beaconing, odd ports, spoofing, unauthorized lateral access, "
+        "or behavior that does not match the guessed device type (e.g. a TV or printer probing LAN ports).\n"
+        "   - category='privacy': irresponsible outgoing commercial vendor data collection (smart TVs sending ACR/viewing logs, "
+        "OS/app telemetry or analytics when idle, IoT cloud uploads, hidden ad-tracking/metrics SDKs).\n"
+        "Report up to 8 of the most significant findings without duplicating flagged_anomalies.\n"
+        "3. REVIEW RULE HINTS (anomaly_reviews): Evaluate flagged_anomalies, marking benign desktop traffic as benign and real "
+        "intrusions or unwanted vendor data collection as suspicious or malicious.\n"
+        "Keep every summary, reasoning, reason, and recommendation concise (1-2 short sentences). Respond ONLY with valid JSON.");
 
     const QString userPrompt = QStringLiteral("Recorded network telemetry digest:\n")
         + QString::fromUtf8(QJsonDocument(sessionDigest).toJson(QJsonDocument::Compact));
 
-    // Size num_ctx to fit the actual prompt + output headroom without wasting VRAM on a huge KV cache.
-    const int estimatedTokens = static_cast<int>((systemPrompt.size() + userPrompt.size()) / 3) + 2048;
+    const int estimatedTokens = static_cast<int>((systemPrompt.size() + userPrompt.size()) / 3) + 2400;
     int numCtx = 4096;
     if (estimatedTokens > 12288)
         numCtx = 16384;
@@ -198,14 +219,13 @@ void OllamaClient::analyzeSession(const QString &model, const QJsonObject &sessi
 
     QJsonObject payload;
     payload.insert(QStringLiteral("model"), model);
-    // Stream NDJSON chunks so Qt sees live bytes during slow CPU/GPU generation and never times out mid-reply.
     payload.insert(QStringLiteral("stream"), true);
     payload.insert(QStringLiteral("think"), false);
     payload.insert(QStringLiteral("format"), buildResponseSchema());
     payload.insert(QStringLiteral("options"), QJsonObject{
         {QStringLiteral("temperature"), 0.2},
         {QStringLiteral("num_ctx"), numCtx},
-        {QStringLiteral("num_predict"), 1400},
+        {QStringLiteral("num_predict"), 1800},
     });
     payload.insert(QStringLiteral("messages"), QJsonArray{
         QJsonObject{{QStringLiteral("role"), QStringLiteral("system")}, {QStringLiteral("content"), systemPrompt}},
@@ -221,7 +241,6 @@ void OllamaClient::analyzeSession(const QString &model, const QJsonObject &sessi
     url.setPath(QStringLiteral("/api/chat"));
     QNetworkRequest req(url);
     req.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
-    // Per-chunk stall timeout (resets on every streamed token).
     req.setTransferTimeout(AnalysisTimeoutMs);
 
     m_analysisReply = m_nam.post(req, QJsonDocument(payload).toJson(QJsonDocument::Compact));
@@ -247,7 +266,6 @@ void OllamaClient::analyzeSession(const QString &model, const QJsonObject &sessi
 
         m_streamBuffer.append(reply->readAll());
         processStreamBuffer();
-        // Handle a trailing non-newline-terminated JSON object (e.g. non-streaming servers).
         if (!m_streamBuffer.trimmed().isEmpty()) {
             m_streamBuffer.append('\n');
             processStreamBuffer();
@@ -343,6 +361,30 @@ bool OllamaClient::parseReviewJson(const QString &content, const QString &model,
         QStringLiteral("medium"));
     r.summary = obj.value(QStringLiteral("summary")).toString().trimmed();
 
+    for (const QJsonValue &v : obj.value(QStringLiteral("device_guesses")).toArray()) {
+        const QJsonObject item = v.toObject();
+        OllamaDeviceGuess dg;
+        dg.ip = item.value(QStringLiteral("ip")).toString().trimmed();
+        dg.deviceType = item.value(QStringLiteral("device_type")).toString().trimmed();
+        dg.category = normalizeVerdict(
+            item.value(QStringLiteral("category")).toString(),
+            {QStringLiteral("router"), QStringLiteral("computer"), QStringLiteral("phone"),
+             QStringLiteral("tv"), QStringLiteral("iot"), QStringLiteral("printer"),
+             QStringLiteral("server"), QStringLiteral("unknown")},
+            QStringLiteral("unknown"));
+        dg.confidence = normalizeVerdict(
+            item.value(QStringLiteral("confidence")).toString(),
+            {QStringLiteral("high"), QStringLiteral("medium"), QStringLiteral("low")},
+            QStringLiteral("medium"));
+        dg.reasoning = item.value(QStringLiteral("reasoning")).toString().trimmed();
+        dg.dataRisk = normalizeVerdict(
+            item.value(QStringLiteral("data_risk")).toString(),
+            {QStringLiteral("normal"), QStringLiteral("chatty_vendor"), QStringLiteral("suspicious")},
+            QStringLiteral("normal"));
+        if (!dg.ip.isEmpty() && !dg.deviceType.isEmpty())
+            r.deviceGuesses.append(dg);
+    }
+
     for (const QJsonValue &v : obj.value(QStringLiteral("anomaly_reviews")).toArray()) {
         const QJsonObject item = v.toObject();
         OllamaAnomalyVerdict av;
@@ -365,6 +407,10 @@ bool OllamaClient::parseReviewJson(const QString &content, const QString &model,
         const QJsonObject item = v.toObject();
         OllamaDiscoveredAnomaly da;
         da.title = item.value(QStringLiteral("title")).toString().trimmed();
+        da.category = normalizeVerdict(
+            item.value(QStringLiteral("category")).toString(),
+            {QStringLiteral("intrusion"), QStringLiteral("privacy")},
+            QStringLiteral("intrusion"));
         da.severity = normalizeVerdict(
             item.value(QStringLiteral("severity")).toString(),
             {QStringLiteral("high"), QStringLiteral("medium"), QStringLiteral("low")},

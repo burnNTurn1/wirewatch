@@ -10,12 +10,15 @@
 
 #include <pcap/pcap.h>
 #include <poll.h>
+#include <pwd.h>
 #include <signal.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 namespace {
@@ -43,10 +46,13 @@ QString readTrimmed(const QString &path) {
 struct DispatchContext {
     int linkType = 0;
     qint64 packets = 0;
+    pcap_dumper_t *dumper = nullptr;
 };
 
 void onPcapPacket(u_char *user, const struct pcap_pkthdr *header, const u_char *bytes) {
     auto *ctx = reinterpret_cast<DispatchContext *>(user);
+    if (ctx->dumper)
+        pcap_dump(reinterpret_cast<u_char *>(ctx->dumper), header, bytes);
     const qint64 tsMs = static_cast<qint64>(header->ts.tv_sec) * 1000
         + static_cast<qint64>(header->ts.tv_usec) / 1000;
     PacketSummary summary;
@@ -58,6 +64,24 @@ void onPcapPacket(u_char *user, const struct pcap_pkthdr *header, const u_char *
     const QByteArray line = QJsonDocument(msg).toJson(QJsonDocument::Compact);
     std::fwrite(line.constData(), 1, static_cast<size_t>(line.size()), stdout);
     std::fputc('\n', stdout);
+}
+
+void fixDumpOwnership(const QByteArray &dumpPath) {
+    ::chmod(dumpPath.constData(), 0600);
+    // When launched via pkexec, hand ownership of the recorded .pcap back to the desktop user.
+    const char *uidEnv = std::getenv("PKEXEC_UID");
+    if (!uidEnv || !*uidEnv)
+        return;
+    char *end = nullptr;
+    const unsigned long uid = std::strtoul(uidEnv, &end, 10);
+    if (!end || *end != '\0')
+        return;
+    gid_t gid = static_cast<gid_t>(uid);
+    if (struct passwd *pw = ::getpwuid(static_cast<uid_t>(uid)))
+        gid = pw->pw_gid;
+    if (::chown(dumpPath.constData(), static_cast<uid_t>(uid), gid) != 0) {
+        // Non-fatal: file still exists in the user's private temp directory.
+    }
 }
 
 int interfaceRank(const NetInterfaceInfo &info) {
@@ -112,7 +136,8 @@ QList<NetInterfaceInfo> CaptureWorker::listInterfaces() {
     return result;
 }
 
-int CaptureWorker::runCapture(const QString &interfaceName, int durationSeconds, const QString &pcapFile) {
+int CaptureWorker::runCapture(const QString &interfaceName, int durationSeconds,
+                              const QString &pcapFile, const QString &dumpPcapPath) {
     char errbuf[PCAP_ERRBUF_SIZE] = {};
     pcap_t *handle = nullptr;
 
@@ -167,8 +192,9 @@ int CaptureWorker::runCapture(const QString &interfaceName, int durationSeconds,
         return 1;
     }
 
-    // 256 bytes captures Ethernet/VLAN + IPv4/IPv6 + TCP/UDP + full DNS QNAME cleanly.
-    if (pcap_set_snaplen(handle, 256) != 0
+    // 512 bytes captures Ethernet/VLAN + IPv4/IPv6 + TCP/UDP + full TLS ClientHello SNI,
+    // mDNS service announcements, DHCP hostname/vendor options, and DNS queries.
+    if (pcap_set_snaplen(handle, 512) != 0
         || pcap_set_promisc(handle, 0) != 0
         || pcap_set_timeout(handle, 100) != 0
         || pcap_set_immediate_mode(handle, 1) != 0) {
@@ -207,18 +233,36 @@ int CaptureWorker::runCapture(const QString &interfaceName, int durationSeconds,
         return 1;
     }
 
+    DispatchContext ctx;
+    ctx.linkType = pcap_datalink(handle);
+
+    QByteArray dumpPathBytes;
+    if (!dumpPcapPath.isEmpty()) {
+        dumpPathBytes = dumpPcapPath.toLocal8Bit();
+        ctx.dumper = pcap_dump_open(handle, dumpPathBytes.constData());
+        if (!ctx.dumper) {
+            writeJsonLine(stderr, {
+                {QStringLiteral("error"), QStringLiteral("capture_failed")},
+                {QStringLiteral("message"), QStringLiteral("Could not open .pcap dump file: ")
+                    + QString::fromLocal8Bit(pcap_geterr(handle))},
+            });
+            pcap_close(handle);
+            return 1;
+        }
+        fixDumpOwnership(dumpPathBytes);
+    }
+
     gStopRequested = 0;
     signal(SIGINT, handleSignal);
     signal(SIGTERM, handleSignal);
 
     const int pcapFd = pcap_get_selectable_fd(handle);
-    DispatchContext ctx;
-    ctx.linkType = pcap_datalink(handle);
 
     writeJsonLine(stdout, {
         {QStringLiteral("type"), QStringLiteral("started")},
         {QStringLiteral("mode"), QStringLiteral("live")},
         {QStringLiteral("interface"), interfaceName},
+        {QStringLiteral("dump"), dumpPcapPath},
     });
 
     const auto startTime = std::chrono::steady_clock::now();
@@ -256,7 +300,6 @@ int CaptureWorker::runCapture(const QString &interfaceName, int durationSeconds,
             break;
         }
 
-        // Parent closes stdin (or dies) to stop an elevated pkexec helper cleanly.
         if (fds[stdinIdx].revents & (POLLHUP | POLLERR | POLLNVAL))
             break;
         if (fds[stdinIdx].revents & POLLIN) {
@@ -271,19 +314,30 @@ int CaptureWorker::runCapture(const QString &interfaceName, int durationSeconds,
 
         if (pcapFd < 0 || (fds[0].revents & POLLIN)) {
             const int dispatched = pcap_dispatch(handle, 64, onPcapPacket, reinterpret_cast<u_char *>(&ctx));
-            if (dispatched > 0)
+            if (dispatched > 0) {
                 std::fflush(stdout);
-            else if (dispatched == -1) {
+                if (ctx.dumper)
+                    pcap_dump_flush(ctx.dumper);
+            } else if (dispatched == -1) {
                 writeJsonLine(stderr, {
                     {QStringLiteral("error"), QStringLiteral("capture_failed")},
                     {QStringLiteral("message"), QString::fromLocal8Bit(pcap_geterr(handle))},
                 });
+                if (ctx.dumper)
+                    pcap_dump_close(ctx.dumper);
                 pcap_close(handle);
                 return 1;
             } else if (dispatched == -2) {
                 break;
             }
         }
+    }
+
+    if (ctx.dumper) {
+        pcap_dump_flush(ctx.dumper);
+        pcap_dump_close(ctx.dumper);
+        if (!dumpPathBytes.isEmpty())
+            fixDumpOwnership(dumpPathBytes);
     }
 
     struct pcap_stat stats {};

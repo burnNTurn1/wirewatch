@@ -8,17 +8,13 @@ Wirewatch records rich behavioral telemetry on a chosen network interface (defau
 
 **Privacy first:** Wirewatch enforces a loopback-only endpoint check (`127.0.0.1` / `localhost` / `::1`) and never sends network traffic or digests off your machine.
 
-## What it detects
+## What it detects & maps
 
-- **Port scans** — one host probing many distinct destination ports in 60s
-- **SYN floods** — TCP SYN bursts with low ACK balance
-- **ARP spoofing** — MAC address changes for an observed IP on the LAN
-- **Traffic spikes** — sudden byte or packet rate surges above a rolling baseline
-- **DNS anomalies** — high-entropy / overly long query names (tunneling) and query bursts
-- **Host sweeps** — one source sweeping many hosts on a port or via ICMP echo
-- **Periodic beaconing** — regular low-jitter callback intervals to an external endpoint
-- **High-risk ports** — traffic on commonly abused or sensitive ports (Telnet, SMB, RDP, VNC, 4444, etc.)
-- **Connection reset storms** — bursts of TCP RST or ICMP Unreachable errors
+- **Interactive Network Map (`M`):** Passively discovers LAN devices (gateway, workstations, phones, smart TVs, IoT sensors) and external endpoints using Ethernet MAC/OUI vendor lookup, IP TTL OS hints, mDNS service announcements, DHCP hostnames/vendor classes, DNS queries, and TLS ClientHello SNI — with zero active scanning.
+- **Local AI Device Identification:** Feeds each LAN device's passive fingerprint bundle to your local Ollama model (`qwen3.5:9b`, `qwen3.5:4b-gpu`, etc.) to guess the device type, role, confidence, and data-collection risk.
+- **Commercial Vendor Telemetry & Privacy Auditing:** Flags commercial telemetry, ad-tracking, smart-TV ACR, and silent phone-home endpoints (via both DNS and TLS SNI, even when DNS-over-HTTPS is used) and asks local Ollama to highlight irresponsible outgoing vendor data collection.
+- **Network Intrusion Detection:** Port scans, SYN floods, ARP spoofing, traffic spikes, DNS tunneling/bursts, host sweeps, periodic beaconing, high-risk ports, reset storms, plus LLM-discovered slow uploads/probes.
+- **Standard `.pcap` Recording (`S` / `O`):** Records raw captured frames via `libpcap` during live scans so you can save standard `.pcap` files for later review in Wirewatch or Wireshark.
 
 ## Keyboard shortcuts
 
@@ -27,12 +23,14 @@ Wirewatch records rich behavioral telemetry on a chosen network interface (defau
 | `Space` | Start or stop scan |
 | `A` | Analyze recorded traffic with local Ollama (or cancel while running) |
 | `Up` / `Down` | Select abnormality |
-| `Tab` | Switch between session overview and selected anomaly detail |
+| `Tab` | Cycle between session overview, network map, and anomaly detail |
+| `M` | Open interactive network map |
 | `F` | Cycle severity filter (`All` / `High` / `Medium` / `Low`) |
 | `D` | Dismiss selected abnormality |
 | `Ctrl+Z` / `Ctrl+Shift+Z` | Undo / redo dismiss |
 | `C` | Copy selected abnormality to clipboard |
 | `O` | Open an existing `.pcap` capture file |
+| `S` | Save recorded `.pcap` capture to disk |
 | `E` | Export session digest & local AI review as JSON |
 | `X` | Clear session |
 | `R` | Refresh network interfaces and local Ollama models |

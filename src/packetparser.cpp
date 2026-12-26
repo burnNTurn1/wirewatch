@@ -44,7 +44,17 @@ QString formatIpv6(const uint8_t *p) {
     return QHostAddress(addr).toString();
 }
 
-// Decodes the first DNS question name while guarding against malformed pointer loops.
+QString sanitizeAscii(const uint8_t *p, uint32_t len) {
+    QString s;
+    s.reserve(static_cast<int>(len));
+    for (uint32_t i = 0; i < len; ++i) {
+        if (p[i] >= 32 && p[i] <= 126)
+            s.append(QChar(p[i]));
+    }
+    return s.trimmed();
+}
+
+// Decodes the first DNS/mDNS question name while guarding against malformed pointer loops.
 QString parseDnsQname(const uint8_t *dns, uint32_t len) {
     if (len < 13)
         return {};
@@ -86,6 +96,85 @@ QString parseDnsQname(const uint8_t *dns, uint32_t len) {
     return labels.join(QChar('.')).toLower();
 }
 
+// Extracts the plaintext Server Name Indication (SNI) hostname from a TLS ClientHello
+// so vendor/tracking endpoints remain visible even when DNS-over-HTTPS is used.
+QString parseTlsSni(const uint8_t *tls, uint32_t len) {
+    // TLS record header (5 bytes): ContentType=0x16 (Handshake), Version 0x03xx.
+    if (len < 43 || tls[0] != 0x16 || tls[1] != 0x03)
+        return {};
+    // Handshake header (4 bytes): HandshakeType=0x01 (ClientHello).
+    if (tls[5] != 0x01)
+        return {};
+    uint32_t pos = 5 + 4 + 2 + 32; // record + handshake + client_version + random
+    if (pos >= len)
+        return {};
+    const uint8_t sessionLen = tls[pos];
+    pos += 1 + sessionLen;
+    if (pos + 2 > len)
+        return {};
+    const uint16_t cipherLen = readBe16(tls + pos);
+    pos += 2 + cipherLen;
+    if (pos + 1 > len)
+        return {};
+    const uint8_t compLen = tls[pos];
+    pos += 1 + compLen;
+    if (pos + 2 > len)
+        return {};
+    const uint16_t extTotalLen = readBe16(tls + pos);
+    pos += 2;
+    const uint32_t extEnd = std::min<uint32_t>(len, pos + extTotalLen);
+
+    while (pos + 4 <= extEnd) {
+        const uint16_t extType = readBe16(tls + pos);
+        const uint16_t extLen = readBe16(tls + pos + 2);
+        pos += 4;
+        if (pos + extLen > extEnd)
+            break;
+        if (extType == 0x0000 && extLen >= 5) { // server_name extension
+            uint32_t sPos = pos + 2; // skip server_name_list length
+            while (sPos + 3 <= pos + extLen) {
+                const uint8_t nameType = tls[sPos];
+                const uint16_t nameLen = readBe16(tls + sPos + 1);
+                sPos += 3;
+                if (sPos + nameLen > pos + extLen)
+                    break;
+                if (nameType == 0x00 && nameLen > 0 && nameLen <= 253)
+                    return sanitizeAscii(tls + sPos, nameLen).toLower();
+                sPos += nameLen;
+            }
+        }
+        pos += extLen;
+    }
+    return {};
+}
+
+// Extracts Option 12 (Host Name) and Option 60 (Vendor Class Identifier) from BOOTP/DHCP.
+void parseDhcpOptions(const uint8_t *dhcp, uint32_t len, PacketSummary *out) {
+    if (len < 240)
+        return;
+    // Standard DHCP magic cookie: 99.130.83.99 (0x63825363) at offset 236.
+    if (dhcp[236] != 0x63 || dhcp[237] != 0x82 || dhcp[238] != 0x53 || dhcp[239] != 0x63)
+        return;
+    uint32_t pos = 240;
+    while (pos < len) {
+        const uint8_t opt = dhcp[pos++];
+        if (opt == 0)
+            continue;
+        if (opt == 255)
+            break;
+        if (pos >= len)
+            break;
+        const uint8_t optLen = dhcp[pos++];
+        if (pos + optLen > len)
+            break;
+        if (opt == 12 && optLen > 0 && optLen <= 64)
+            out->dhcpHostname = sanitizeAscii(dhcp + pos, optLen);
+        else if (opt == 60 && optLen > 0 && optLen <= 64)
+            out->dhcpVendor = sanitizeAscii(dhcp + pos, optLen);
+        pos += optLen;
+    }
+}
+
 void parseTransport(quint8 proto, const uint8_t *payload, uint32_t len, bool ipv6, PacketSummary *out) {
     if (proto == 6) {
         out->protocol = QStringLiteral("TCP");
@@ -93,21 +182,38 @@ void parseTransport(quint8 proto, const uint8_t *payload, uint32_t len, bool ipv
             out->srcPort = readBe16(payload);
             out->dstPort = readBe16(payload + 2);
             out->tcpFlags = payload[13];
+            const uint32_t tcpHdrLen = static_cast<uint32_t>((payload[12] >> 4) & 0x0F) * 4;
+            if (tcpHdrLen >= 20 && tcpHdrLen < len && (out->dstPort == 443 || out->dstPort == 8443)) {
+                out->tlsSni = parseTlsSni(payload + tcpHdrLen, len - tcpHdrLen);
+            }
         }
     } else if (proto == 17) {
         out->protocol = QStringLiteral("UDP");
         if (len >= 8) {
             out->srcPort = readBe16(payload);
             out->dstPort = readBe16(payload + 2);
-            if ((out->srcPort == 53 || out->dstPort == 53) && len >= 20) {
-                const uint8_t *dns = payload + 8;
-                const uint32_t dnsLen = len - 8;
-                const quint16 flags = readBe16(dns + 2);
-                const quint16 qdCount = readBe16(dns + 4);
+            const uint8_t *udpData = payload + 8;
+            const uint32_t udpLen = len - 8;
+
+            if ((out->srcPort == 53 || out->dstPort == 53) && udpLen >= 12) {
+                const quint16 flags = readBe16(udpData + 2);
+                const quint16 qdCount = readBe16(udpData + 4);
                 out->protocol = QStringLiteral("DNS");
                 out->isDnsQuery = (flags & 0x8000) == 0;
                 if (qdCount > 0)
-                    out->dnsQuery = parseDnsQname(dns, dnsLen);
+                    out->dnsQuery = parseDnsQname(udpData, udpLen);
+            } else if ((out->srcPort == 5353 || out->dstPort == 5353) && udpLen >= 12) {
+                const quint16 flags = readBe16(udpData + 2);
+                const quint16 qdCount = readBe16(udpData + 4);
+                const quint16 anCount = readBe16(udpData + 6);
+                out->protocol = QStringLiteral("mDNS");
+                out->isDnsQuery = (flags & 0x8000) == 0;
+                if (qdCount > 0 || anCount > 0)
+                    out->dnsQuery = parseDnsQname(udpData, udpLen);
+            } else if ((out->srcPort == 67 || out->srcPort == 68 || out->dstPort == 67 || out->dstPort == 68)
+                       && udpLen >= 240) {
+                out->protocol = QStringLiteral("DHCP");
+                parseDhcpOptions(udpData, udpLen, out);
             }
         }
     } else if (proto == 1 && !ipv6) {
@@ -133,6 +239,7 @@ void parseIpv4(const uint8_t *ip, uint32_t len, PacketSummary *out) {
     const uint32_t ihl = static_cast<uint32_t>(ip[0] & 0x0F) * 4;
     if (ihl < 20 || ihl > len)
         return;
+    out->ttl = ip[8];
     out->srcIp = formatIpv4(ip + 12);
     out->dstIp = formatIpv4(ip + 16);
     parseTransport(ip[9], ip + ihl, len - ihl, false, out);
@@ -141,11 +248,11 @@ void parseIpv4(const uint8_t *ip, uint32_t len, PacketSummary *out) {
 void parseIpv6(const uint8_t *ip, uint32_t len, PacketSummary *out) {
     if (len < 40 || (ip[0] >> 4) != 6)
         return;
+    out->ttl = ip[7]; // Hop Limit
     out->srcIp = formatIpv6(ip + 8);
     out->dstIp = formatIpv6(ip + 24);
     quint8 next = ip[6];
     uint32_t offset = 40;
-    // Skip common extension headers so we still reach TCP/UDP/ICMPv6.
     for (int depth = 0; depth < 4 && offset + 2 <= len; ++depth) {
         if (next == 0 || next == 43 || next == 60) {
             const uint32_t extLen = (static_cast<uint32_t>(ip[offset + 1]) + 1) * 8;
@@ -187,6 +294,10 @@ QJsonObject PacketSummary::toJson() const {
     obj.insert(QStringLiteral("t"), timestampMs);
     obj.insert(QStringLiteral("len"), static_cast<qint64>(wireLength));
     obj.insert(QStringLiteral("p"), protocol);
+    if (!srcMac.isEmpty())
+        obj.insert(QStringLiteral("sm"), srcMac);
+    if (!dstMac.isEmpty())
+        obj.insert(QStringLiteral("dm"), dstMac);
     if (!srcIp.isEmpty())
         obj.insert(QStringLiteral("s"), srcIp);
     if (!dstIp.isEmpty())
@@ -197,6 +308,8 @@ QJsonObject PacketSummary::toJson() const {
         obj.insert(QStringLiteral("dp"), dstPort);
     if (tcpFlags != 0)
         obj.insert(QStringLiteral("f"), tcpFlags);
+    if (ttl != 0)
+        obj.insert(QStringLiteral("ttl"), ttl);
     if (icmpType != 0 || icmpCode != 0) {
         obj.insert(QStringLiteral("it"), icmpType);
         obj.insert(QStringLiteral("ic"), icmpCode);
@@ -210,6 +323,12 @@ QJsonObject PacketSummary::toJson() const {
         obj.insert(QStringLiteral("q"), dnsQuery);
         obj.insert(QStringLiteral("dq"), isDnsQuery);
     }
+    if (!tlsSni.isEmpty())
+        obj.insert(QStringLiteral("sni"), tlsSni);
+    if (!dhcpHostname.isEmpty())
+        obj.insert(QStringLiteral("dh"), dhcpHostname);
+    if (!dhcpVendor.isEmpty())
+        obj.insert(QStringLiteral("dv"), dhcpVendor);
     return obj;
 }
 
@@ -220,11 +339,14 @@ bool PacketSummary::fromJson(const QJsonObject &obj, PacketSummary *out) {
     out->timestampMs = static_cast<qint64>(obj.value(QStringLiteral("t")).toDouble());
     out->wireLength = static_cast<quint32>(obj.value(QStringLiteral("len")).toInt());
     out->protocol = obj.value(QStringLiteral("p")).toString();
+    out->srcMac = obj.value(QStringLiteral("sm")).toString();
+    out->dstMac = obj.value(QStringLiteral("dm")).toString();
     out->srcIp = obj.value(QStringLiteral("s")).toString();
     out->dstIp = obj.value(QStringLiteral("d")).toString();
     out->srcPort = static_cast<quint16>(obj.value(QStringLiteral("sp")).toInt());
     out->dstPort = static_cast<quint16>(obj.value(QStringLiteral("dp")).toInt());
     out->tcpFlags = static_cast<quint8>(obj.value(QStringLiteral("f")).toInt());
+    out->ttl = static_cast<quint8>(obj.value(QStringLiteral("ttl")).toInt());
     out->icmpType = static_cast<quint8>(obj.value(QStringLiteral("it")).toInt());
     out->icmpCode = static_cast<quint8>(obj.value(QStringLiteral("ic")).toInt());
     out->arpOp = static_cast<quint16>(obj.value(QStringLiteral("ao")).toInt());
@@ -232,6 +354,9 @@ bool PacketSummary::fromJson(const QJsonObject &obj, PacketSummary *out) {
     out->arpSenderIp = obj.value(QStringLiteral("ai")).toString();
     out->dnsQuery = obj.value(QStringLiteral("q")).toString();
     out->isDnsQuery = obj.value(QStringLiteral("dq")).toBool();
+    out->tlsSni = obj.value(QStringLiteral("sni")).toString();
+    out->dhcpHostname = obj.value(QStringLiteral("dh")).toString();
+    out->dhcpVendor = obj.value(QStringLiteral("dv")).toString();
     return true;
 }
 
@@ -251,6 +376,8 @@ bool PacketParser::parse(int linkType, const uint8_t *data, uint32_t capLen, uin
     if (linkType == DltEn10Mb) {
         if (capLen < 14)
             return true;
+        out->dstMac = formatMac(data);
+        out->srcMac = formatMac(data + 6);
         etherType = readBe16(data + 12);
         offset = 14;
         while ((etherType == 0x8100 || etherType == 0x88A8) && offset + 4 <= capLen) {

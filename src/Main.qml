@@ -32,7 +32,7 @@ ApplicationWindow {
         return luma > 0.58 ? "#111111" : "#ffffff"
     }
 
-    // 0 = Session overview & local AI summary, 1 = Selected anomaly detail.
+    // 0 = Session overview & local AI summary, 1 = Network map, 2 = Selected anomaly detail.
     property int detailTab: 0
     readonly property bool modalOpen: helpPopup.opened || quitDialog.opened
 
@@ -122,8 +122,14 @@ ApplicationWindow {
         if (type === "beaconing") return qsTr("Beaconing")
         if (type === "suspicious_port") return qsTr("High-risk port")
         if (type === "rst_storm") return qsTr("Reset storm")
+        if (type === "vendor_telemetry") return qsTr("Commercial telemetry")
         if (type === "ai_finding") return qsTr("AI-discovered abnormality")
         return type
+    }
+
+    function categoryLabel(cat) {
+        if (cat === "privacy") return qsTr("Vendor data")
+        return qsTr("Intrusion")
     }
 
     function errorHeadline(code) {
@@ -139,6 +145,8 @@ ApplicationWindow {
         if (code === "exported") return qsTr("Report exported to %1").arg(arg)
         if (code === "export_failed") return qsTr("Export failed: %1").arg(arg)
         if (code === "open_failed") return qsTr("Open failed: %1").arg(arg)
+        if (code === "pcap_saved") return qsTr("Capture saved to %1").arg(arg)
+        if (code === "save_pcap_failed") return qsTr("Save .pcap failed: %1").arg(arg)
         if (code === "ai_review_done") return qsTr("Local review completed by %1").arg(arg)
         return ""
     }
@@ -166,13 +174,14 @@ ApplicationWindow {
         onActivated: backend.aiBusy ? backend.cancelAiReview() : backend.analyzeWithLocalAi()
     }
     Shortcut { sequence: "F"; enabled: !win.modalOpen; onActivated: backend.cycleSeverityFilter() }
-    Shortcut { sequence: "Tab"; enabled: !win.modalOpen; onActivated: win.detailTab = (win.detailTab === 0 ? 1 : 0) }
+    Shortcut { sequence: "Tab"; enabled: !win.modalOpen; onActivated: win.detailTab = (win.detailTab + 1) % 3 }
+    Shortcut { sequence: "M"; enabled: !win.modalOpen; onActivated: win.detailTab = 1 }
     Shortcut {
         sequence: "Up"
         enabled: !win.modalOpen && backend.visibleAnomalies.length > 0
         onActivated: {
             backend.selectAnomaly(Math.max(0, backend.selectedAnomalyIndex - 1))
-            win.detailTab = 1
+            win.detailTab = 2
         }
     }
     Shortcut {
@@ -180,12 +189,13 @@ ApplicationWindow {
         enabled: !win.modalOpen && backend.visibleAnomalies.length > 0
         onActivated: {
             backend.selectAnomaly(Math.min(backend.visibleAnomalies.length - 1, backend.selectedAnomalyIndex + 1))
-            win.detailTab = 1
+            win.detailTab = 2
         }
     }
     Shortcut { sequence: "D"; enabled: !win.modalOpen && backend.selectedAnomalyIndex >= 0; onActivated: backend.dismissSelected() }
     Shortcut { sequence: "C"; enabled: !win.modalOpen && backend.selectedAnomalyIndex >= 0; onActivated: backend.copySelectedAnomaly() }
     Shortcut { sequence: "O"; enabled: !win.modalOpen && !backend.scanning; onActivated: backend.openPcapDialog() }
+    Shortcut { sequence: "S"; enabled: !win.modalOpen && !backend.scanning && backend.hasRecordedPcap; onActivated: backend.savePcapDialog() }
     Shortcut { sequence: "E"; enabled: !win.modalOpen && backend.hasSessionData; onActivated: backend.exportReportDialog() }
     Shortcut { sequence: "X"; enabled: !win.modalOpen && !backend.scanning && backend.hasSessionData; onActivated: backend.clearSession() }
     Shortcut { sequence: "R"; enabled: !win.modalOpen; onActivated: { backend.refreshInterfaces(); backend.refreshModels() } }
@@ -562,7 +572,7 @@ ApplicationWindow {
 
                                                 Label {
                                                     Layout.fillWidth: true
-                                                    text: modelData.aiDetected && modelData.title !== ""
+                                                    text: (modelData.aiDetected || modelData.type === "vendor_telemetry") && modelData.title !== ""
                                                         ? modelData.title
                                                         : win.anomalyTypeLabel(modelData.type)
                                                     font.bold: true
@@ -602,6 +612,13 @@ ApplicationWindow {
                                                 }
 
                                                 Label {
+                                                    visible: modelData.category === "privacy"
+                                                    font.pixelSize: 11
+                                                    color: win.mediumColor
+                                                    text: "· " + qsTr("Vendor data")
+                                                }
+
+                                                Label {
                                                     visible: modelData.aiDetected
                                                     font.pixelSize: 11
                                                     font.bold: true
@@ -632,7 +649,7 @@ ApplicationWindow {
                                         anchors.fill: parent
                                         onClicked: {
                                             backend.selectAnomaly(index)
-                                            win.detailTab = 1
+                                            win.detailTab = 2
                                         }
                                     }
                                 }
@@ -700,18 +717,19 @@ ApplicationWindow {
 
                         RowLayout {
                             anchors.fill: parent
-                            anchors.leftMargin: 20
-                            anchors.rightMargin: 20
-                            spacing: 8
+                            anchors.leftMargin: 14
+                            anchors.rightMargin: 14
+                            spacing: 6
 
                             Repeater {
                                 model: [
                                     { idx: 0, label: qsTr("Session overview") },
-                                    { idx: 1, label: qsTr("Selected anomaly") }
+                                    { idx: 1, label: qsTr("Network map") },
+                                    { idx: 2, label: qsTr("Selected anomaly") }
                                 ]
                                 delegate: Rectangle {
                                     required property var modelData
-                                    Layout.preferredWidth: tabLabel.implicitWidth + 24
+                                    Layout.preferredWidth: tabLabel.implicitWidth + 18
                                     Layout.preferredHeight: 30
                                     radius: Math.min(4, theme.radius)
                                     color: win.detailTab === modelData.idx ? win.surfaceColor : "transparent"
@@ -721,7 +739,7 @@ ApplicationWindow {
                                         id: tabLabel
                                         anchors.centerIn: parent
                                         text: modelData.label
-                                        font.pixelSize: 13
+                                        font.pixelSize: 12
                                         font.bold: win.detailTab === modelData.idx
                                         color: win.detailTab === modelData.idx ? theme.foreground : win.mutedColor
                                     }
@@ -734,14 +752,10 @@ ApplicationWindow {
 
                             Item { Layout.fillWidth: true }
 
-                            Label {
-                                font.pixelSize: 11
-                                color: win.okColor
-                                text: qsTr("Local only · 127.0.0.1")
-                            }
-
                             Button {
                                 flat: true
+                                leftPadding: 8
+                                rightPadding: 8
                                 focusPolicy: Qt.NoFocus
                                 Material.roundedScale: theme.radius
                                 enabled: !backend.scanning
@@ -750,7 +764,21 @@ ApplicationWindow {
                             }
 
                             Button {
+                                objectName: "savePcapButton"
                                 flat: true
+                                leftPadding: 8
+                                rightPadding: 8
+                                focusPolicy: Qt.NoFocus
+                                Material.roundedScale: theme.radius
+                                enabled: !backend.scanning && backend.hasRecordedPcap
+                                text: qsTr("Save .pcap")
+                                onClicked: backend.savePcapDialog()
+                            }
+
+                            Button {
+                                flat: true
+                                leftPadding: 8
+                                rightPadding: 8
                                 focusPolicy: Qt.NoFocus
                                 Material.roundedScale: theme.radius
                                 enabled: backend.hasSessionData
@@ -876,6 +904,12 @@ ApplicationWindow {
                                                     text: qsTr("Local AI review")
                                                     font.pixelSize: 15
                                                     font.bold: true
+                                                }
+
+                                                Label {
+                                                    font.pixelSize: 11
+                                                    color: win.okColor
+                                                    text: qsTr("Local only · 127.0.0.1")
                                                 }
 
                                                 Rectangle {
@@ -1017,7 +1051,8 @@ ApplicationWindow {
                                                 font.pixelSize: 12
                                                 color: win.mutedColor
                                                 wrapMode: Text.Wrap
-                                                text: qsTr("Telemetry captured for local AI: %1 flows · %2 unique domains · %3 timeline windows")
+                                                text: qsTr("Telemetry captured for local AI: %1 devices · %2 flows · %3 domains · %4 windows")
+                                                    .arg(win.formatInteger(backend.discoveredDeviceCount))
                                                     .arg(win.formatInteger(backend.trackedFlowCount))
                                                     .arg(win.formatInteger(backend.uniqueDomainCount))
                                                     .arg(win.formatInteger(backend.timelineBucketCount))
@@ -1220,7 +1255,26 @@ ApplicationWindow {
                             }
                         }
 
-                        // Page 1: Selected anomaly detail inspector.
+                        // Page 1: Interactive LAN Network Map & AI device type guesses.
+                        NetworkMap {
+                            objectName: "networkMap"
+                            nodes: backend.networkNodes
+                            edges: backend.networkEdges
+                            selectedDevice: backend.selectedDevice
+                            surfaceColor: win.surfaceColor
+                            borderColor: win.borderColor
+                            mutedColor: win.mutedColor
+                            highColor: win.highColor
+                            mediumColor: win.mediumColor
+                            okColor: win.okColor
+                            rightToLeft: win.rightToLeft
+                            formatBytesFn: win.formatBytes
+                            badgeForegroundFn: win.badgeForeground
+                            confidenceLabelFn: win.confidenceLabel
+                            onDeviceClicked: function(ip) { backend.selectDevice(ip) }
+                        }
+
+                        // Page 2: Selected anomaly detail inspector.
                         Item {
                             Label {
                                 anchors.centerIn: parent
@@ -1260,6 +1314,23 @@ ApplicationWindow {
                                                 font.bold: true
                                                 color: win.badgeForeground(win.severityColor(detailCol.rec.severity || "low"))
                                                 text: win.severityLabel(detailCol.rec.severity || "low")
+                                            }
+                                        }
+
+                                        Rectangle {
+                                            Layout.preferredWidth: catBadgeLbl.implicitWidth + 14
+                                            Layout.preferredHeight: 24
+                                            radius: Math.min(4, theme.radius)
+                                            color: detailCol.rec.category === "privacy" ? win.mediumColor : win.borderColor
+
+                                            Label {
+                                                id: catBadgeLbl
+                                                anchors.centerIn: parent
+                                                font.pixelSize: 11
+                                                font.bold: true
+                                                color: detailCol.rec.category === "privacy"
+                                                    ? win.badgeForeground(win.mediumColor) : theme.foreground
+                                                text: win.categoryLabel(detailCol.rec.category || "intrusion")
                                             }
                                         }
 
@@ -1311,7 +1382,7 @@ ApplicationWindow {
                                         font.pixelSize: 22
                                         font.bold: true
                                         wrapMode: Text.Wrap
-                                        text: detailCol.rec.aiDetected && (detailCol.rec.title || "") !== ""
+                                        text: (detailCol.rec.aiDetected || detailCol.rec.type === "vendor_telemetry") && (detailCol.rec.title || "") !== ""
                                             ? detailCol.rec.title
                                             : win.anomalyTypeLabel(detailCol.rec.type || "")
                                     }
@@ -1499,13 +1570,15 @@ ApplicationWindow {
                     { keys: "Space", action: qsTr("Start or stop scan") },
                     { keys: "A", action: qsTr("Analyze recorded traffic with local Ollama") },
                     { keys: "Up / Down", action: qsTr("Select abnormality") },
-                    { keys: "Tab", action: qsTr("Switch between overview and detail") },
+                    { keys: "Tab", action: qsTr("Cycle overview, map, and detail") },
+                    { keys: "M", action: qsTr("Open network map") },
                     { keys: "F", action: qsTr("Cycle severity filter") },
                     { keys: "D", action: qsTr("Dismiss selected abnormality") },
                     { keys: "Ctrl+Z", action: qsTr("Undo dismiss") },
                     { keys: "Ctrl+Shift+Z", action: qsTr("Redo dismiss") },
                     { keys: "C", action: qsTr("Copy selected abnormality") },
                     { keys: "O", action: qsTr("Open .pcap capture file") },
+                    { keys: "S", action: qsTr("Save recorded .pcap capture") },
                     { keys: "E", action: qsTr("Export JSON report") },
                     { keys: "X", action: qsTr("Clear session") },
                     { keys: "R", action: qsTr("Refresh interfaces and local models") },

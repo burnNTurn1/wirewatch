@@ -16,7 +16,8 @@
 struct AnomalyRecord {
     QString id;
     QString key;
-    QString type; // port_scan, syn_flood, arp_spoof, traffic_spike, dns_anomaly, host_sweep, beaconing, suspicious_port, rst_storm, ai_finding
+    QString type; // port_scan, syn_flood, arp_spoof, traffic_spike, dns_anomaly, host_sweep, beaconing, suspicious_port, rst_storm, vendor_telemetry, ai_finding
+    QString category; // intrusion, privacy
     QString severity; // high, medium, low
     QString title;
     QString detail;
@@ -44,6 +45,52 @@ struct HostStats {
     qint64 bytes = 0;
     QSet<quint16> ports;
     QSet<QString> protocols;
+};
+
+struct DeviceNode {
+    QString ip;
+    QString mac;
+    QString ouiVendor;
+    bool isPrivateMac = false;
+    QString hostname;
+    QString dhcpVendor;
+    bool isLocal = false;
+    bool isGateway = false;
+    int maxTtl = 0;
+    QString osHint;
+    QSet<QString> mdnsServices;
+    QSet<QString> queriedDomains;
+    QSet<QString> sniHosts;
+    QSet<QString> telemetryDomains;
+    QSet<quint16> ports;
+    QSet<QString> protocols;
+    qint64 bytesSent = 0;
+    qint64 bytesRecv = 0;
+    qint64 packets = 0;
+    int intrusionCount = 0;
+    int privacyCount = 0;
+
+    // Populated by local Ollama device identification.
+    QString aiDeviceType;
+    QString aiCategory;    // router, computer, phone, tv, iot, printer, server, external, unknown
+    QString aiConfidence;  // high, medium, low
+    QString aiReasoning;
+    QString aiDataRisk;    // normal, chatty_vendor, suspicious
+
+    QVariantMap toVariantMap() const;
+    QJsonObject toJson() const;
+};
+
+struct NetworkEdge {
+    QString srcIp;
+    QString dstIp;
+    qint64 bytes = 0;
+    qint64 packets = 0;
+    QSet<QString> protocols;
+    bool hasTelemetry = false;
+    bool hasAnomaly = false;
+
+    QVariantMap toVariantMap() const;
 };
 
 struct FlowStats {
@@ -81,10 +128,8 @@ struct TimelineBucket {
     QSet<QString> uniqueHosts;
 };
 
-// Real-time packet telemetry recorder and deterministic anomaly detector.
-// Captures directional flows, rare/unique DNS domains, and per-minute timeline
-// buckets in bounded memory so a local LLM can discover subtle abnormalities
-// beyond fixed deterministic rules.
+// Real-time packet telemetry recorder, passive device fingerprinter, network map
+// builder, and deterministic intrusion + vendor-telemetry detector.
 class AnomalyEngine {
 public:
     AnomalyEngine() = default;
@@ -106,6 +151,8 @@ public:
     int trackedFlowCount() const { return m_flows.size(); }
     int uniqueDomainCount() const { return m_dnsStats.size(); }
     int timelineBucketCount() const { return static_cast<int>(m_timeline.size()); }
+    int discoveredDeviceCount() const;
+    int privacyAnomalyCount() const;
 
     const QList<AnomalyRecord> &anomalies() const { return m_anomalies; }
     QList<AnomalyRecord> &anomalies() { return m_anomalies; }
@@ -116,18 +163,21 @@ public:
     bool setDismissed(const QString &id, bool dismissed);
     bool applyAiReview(const QString &id, const QString &verdict, const QString &reason, const QString &recommendation);
     void clearAiDiscoveredAnomalies();
-    QString addAiDiscoveredAnomaly(const QString &severity, const QString &verdict, const QString &title,
-                                   const QString &reason, const QString &recommendation,
+    QString addAiDiscoveredAnomaly(const QString &category, const QString &severity, const QString &verdict,
+                                   const QString &title, const QString &reason, const QString &recommendation,
                                    const QString &srcIp, const QString &dstIp,
                                    const QString &protocol, int dstPort);
+    bool applyAiDeviceGuess(const QString &ip, const QString &deviceType, const QString &category,
+                            const QString &confidence, const QString &reasoning, const QString &dataRisk);
 
     QVariantList protocolBreakdown() const;
     QVariantList topTalkers(int limit = 10) const;
     QVariantList topDnsQueries(int limit = 10) const;
+    QVariantList networkNodes(int maxExternal = 10) const;
+    QVariantList networkEdges(int limit = 40) const;
 
-    // Builds a rich, structured JSON telemetry digest of the full recorded session
-    // (flows, asymmetric uploads, unusual ports, rare DNS, timeline, and rule hints)
-    // so the local Ollama model can independently discover abnormalities.
+    // Builds a rich, structured JSON telemetry digest (devices, vendor telemetry,
+    // directional flows, rare DNS, timeline, and rule hints) for local Ollama.
     QJsonObject buildSessionDigest(int plannedDurationSec = 0) const;
 
     static double shannonEntropy(const QString &text);
@@ -147,11 +197,14 @@ private:
         qint64 bytes = 0;
     };
 
-    bool recordAnomaly(const QString &key, const QString &type, const QString &severity, const QString &title,
-                       const QString &detail, const QString &srcIp, const QString &dstIp, const QString &protocol,
-                       int dstPort, qint64 timestampMs, const QString &evidenceLine);
+    bool recordAnomaly(const QString &key, const QString &type, const QString &category, const QString &severity,
+                       const QString &title, const QString &detail, const QString &srcIp,
+                       const QString &dstIp, const QString &protocol, int dstPort,
+                       qint64 timestampMs, const QString &evidenceLine);
+    void recordDeviceAndEdge(const PacketSummary &pkt, const QString &proto);
     void recordFlow(const PacketSummary &pkt, const QString &proto, bool isSynOnly, bool isRst);
     void recordTimeline(const PacketSummary &pkt, const QString &proto, bool isSynOnly, bool isRst);
+    bool checkVendorTelemetry(const PacketSummary &pkt, const QString &domain, const QString &sourceProto);
     void flushSecondBucket(const RateBucket &bucket);
     void pruneWindowsIfNeeded(qint64 nowMs);
 
@@ -172,6 +225,8 @@ private:
 
     QHash<QString, qint64> m_protocolCounts;
     QHash<QString, HostStats> m_hosts;
+    QHash<QString, DeviceNode> m_devices;
+    QHash<QString, NetworkEdge> m_edges;
     QHash<QString, FlowStats> m_flows;
     QHash<QString, DnsDomainStats> m_dnsStats;
     QHash<QString, qint64> m_icmpTypeCounts;

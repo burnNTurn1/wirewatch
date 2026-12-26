@@ -19,6 +19,7 @@ struct OllamaAnomalyVerdict {
 
 struct OllamaDiscoveredAnomaly {
     QString title;
+    QString category;       // intrusion, privacy
     QString severity;       // high, medium, low
     QString verdict;        // suspicious, malicious
     QString srcIp;
@@ -29,6 +30,15 @@ struct OllamaDiscoveredAnomaly {
     QString recommendation;
 };
 
+struct OllamaDeviceGuess {
+    QString ip;
+    QString deviceType;
+    QString category;       // router, computer, phone, tv, iot, printer, server, unknown
+    QString confidence;     // high, medium, low
+    QString reasoning;
+    QString dataRisk;       // normal, chatty_vendor, suspicious
+};
+
 struct OllamaReview {
     QString model;
     QString overallVerdict; // normal, suspicious, high_risk
@@ -36,6 +46,7 @@ struct OllamaReview {
     QString summary;
     QList<OllamaAnomalyVerdict> anomalyReviews;
     QList<OllamaDiscoveredAnomaly> discoveredAnomalies;
+    QList<OllamaDeviceGuess> deviceGuesses;
 };
 
 // Strictly local-only Ollama HTTP client. Refuses any non-loopback endpoint

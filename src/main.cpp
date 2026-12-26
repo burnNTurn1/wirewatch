@@ -51,6 +51,7 @@ int runCliIfRequested(int argc, char *argv[]) {
     if (std::strcmp(cmd, "capture") == 0) {
         QString iface;
         QString pcapFile;
+        QString dumpFile;
         int duration = 0;
         for (int i = 2; i < argc; ++i) {
             if (std::strcmp(argv[i], "--interface") == 0 && i + 1 < argc)
@@ -59,8 +60,10 @@ int runCliIfRequested(int argc, char *argv[]) {
                 duration = QString::fromLocal8Bit(argv[++i]).toInt();
             else if (std::strcmp(argv[i], "--pcap") == 0 && i + 1 < argc)
                 pcapFile = QString::fromLocal8Bit(argv[++i]);
+            else if (std::strcmp(argv[i], "--dump") == 0 && i + 1 < argc)
+                dumpFile = QString::fromLocal8Bit(argv[++i]);
         }
-        return CaptureWorker::runCapture(iface, duration, pcapFile);
+        return CaptureWorker::runCapture(iface, duration, pcapFile, dumpFile);
     }
 
     if (std::strcmp(cmd, "analyze") == 0) {

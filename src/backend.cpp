@@ -103,22 +103,29 @@ Backend::Backend(QObject *parent, const QUrl &ollamaUrl, FilePicker *filePicker,
         for (const OllamaAnomalyVerdict &v : review.anomalyReviews)
             m_engine.applyAiReview(v.id, v.verdict, v.reason, v.recommendation);
 
+        // Apply local Ollama device-type guesses to discovered LAN nodes.
+        for (const OllamaDeviceGuess &dg : review.deviceGuesses)
+            m_engine.applyAiDeviceGuess(dg.ip, dg.deviceType, dg.category, dg.confidence, dg.reasoning, dg.dataRisk);
+
         // Promote abnormalities independently discovered by the local LLM directly
         // into the main Abnormalities list, replacing any prior AI-discovered items.
         m_engine.clearAiDiscoveredAnomalies();
         m_aiAdditionalFindings.clear();
         for (const OllamaDiscoveredAnomaly &f : review.discoveredAnomalies) {
             m_engine.addAiDiscoveredAnomaly(
-                f.severity, f.verdict, f.title, f.reason, f.recommendation,
+                f.category, f.severity, f.verdict, f.title, f.reason, f.recommendation,
                 f.srcIp, f.dstIp, f.protocol, f.dstPort);
             m_aiAdditionalFindings.append(QVariantMap{
                 {QStringLiteral("title"), f.title},
+                {QStringLiteral("category"), f.category},
                 {QStringLiteral("severity"), f.severity},
                 {QStringLiteral("reason"), f.reason},
             });
         }
 
         clampSelection();
+        emit statsChanged();
+        emit deviceSelectionChanged();
         emit anomaliesChanged();
         emit selectionChanged();
         emit aiChanged();
@@ -197,6 +204,29 @@ double Backend::progress() const {
     return std::clamp(static_cast<double>(m_elapsedSeconds) / static_cast<double>(planned), 0.0, 1.0);
 }
 
+bool Backend::hasRecordedPcap() const {
+    return !m_recordedPcapPath.isEmpty() && QFileInfo::exists(m_recordedPcapPath) && QFileInfo(m_recordedPcapPath).size() > 0;
+}
+
+QVariantMap Backend::selectedDevice() const {
+    const QVariantList nodes = networkNodes();
+    if (nodes.isEmpty())
+        return {};
+    for (const QVariant &v : nodes) {
+        const QVariantMap m = v.toMap();
+        if (m.value(QStringLiteral("ip")).toString() == m_selectedDeviceIp)
+            return m;
+    }
+    return nodes.first().toMap();
+}
+
+void Backend::selectDevice(const QString &ip) {
+    if (m_selectedDeviceIp == ip)
+        return;
+    m_selectedDeviceIp = ip;
+    emit deviceSelectionChanged();
+}
+
 QVariantList Backend::visibleAnomalies() const {
     QVariantList out;
     for (const AnomalyRecord &rec : m_engine.anomalies()) {
@@ -273,16 +303,21 @@ void Backend::startScan() {
     m_undoStack.clear();
     m_redoStack.clear();
     m_selectedAnomalyIndex = -1;
+    m_selectedDeviceIp.clear();
     m_elapsedSeconds = 0;
     m_errorCode.clear();
     m_errorDetail.clear();
     m_sourceLabel = iface;
     m_triedPkexec = false;
     m_userStopped = false;
+    m_captureTempDir = std::make_unique<QTemporaryDir>();
+    m_recordedPcapPath = m_captureTempDir->isValid()
+        ? m_captureTempDir->filePath(QStringLiteral("capture.pcap")) : QString();
     m_state = QStringLiteral("scanning");
 
     emit stateChanged();
     emit statsChanged();
+    emit deviceSelectionChanged();
     emit anomaliesChanged();
     emit selectionChanged();
     emit timerChanged();
@@ -313,6 +348,9 @@ void Backend::launchCaptureProcess(bool elevated) {
         QStringLiteral("--interface"), iface,
         QStringLiteral("--duration"), QString::number(duration),
     };
+    if (!m_recordedPcapPath.isEmpty()) {
+        args << QStringLiteral("--dump") << m_recordedPcapPath;
+    }
     if (elevated) {
         args.prepend(program);
         program = QStringLiteral("pkexec");
@@ -469,6 +507,9 @@ void Backend::clearSession() {
     m_undoStack.clear();
     m_redoStack.clear();
     m_selectedAnomalyIndex = -1;
+    m_selectedDeviceIp.clear();
+    m_recordedPcapPath.clear();
+    m_captureTempDir.reset();
     m_elapsedSeconds = 0;
     m_state = QStringLiteral("idle");
     m_errorCode.clear();
@@ -478,6 +519,7 @@ void Backend::clearSession() {
     emit stateChanged();
     emit timerChanged();
     emit statsChanged();
+    emit deviceSelectionChanged();
     emit anomaliesChanged();
     emit selectionChanged();
 }
@@ -655,6 +697,9 @@ bool Backend::loadPcapFile(const QString &path) {
 
     m_undoStack.clear();
     m_redoStack.clear();
+    m_recordedPcapPath = path;
+    m_captureTempDir.reset();
+    m_selectedDeviceIp.clear();
     m_sourceLabel = QFileInfo(path).fileName();
     m_elapsedSeconds = m_engine.startMs() > 0 && m_engine.lastPacketMs() >= m_engine.startMs()
         ? static_cast<int>((m_engine.lastPacketMs() - m_engine.startMs()) / 1000) : 0;
@@ -666,8 +711,70 @@ bool Backend::loadPcapFile(const QString &path) {
     emit stateChanged();
     emit timerChanged();
     emit statsChanged();
+    emit deviceSelectionChanged();
     emit anomaliesChanged();
     emit selectionChanged();
+    return true;
+}
+
+void Backend::savePcapDialog() {
+    if (!m_filePicker || !hasRecordedPcap())
+        return;
+    const QString stamp = QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd-HHmmss"));
+    const QString suggested = QStringLiteral("wirewatch-%1.pcap").arg(stamp);
+    m_filePicker->saveFile(
+        tr("Save packet capture"),
+        suggested,
+        tr("Packet captures"),
+        {QStringLiteral("*.pcap")},
+        [this](const QString &path, const QString &error) {
+            if (!error.isEmpty()) {
+                showNotice(QStringLiteral("save_pcap_failed"), error);
+                return;
+            }
+            if (path.isEmpty())
+                return;
+            QString saveErr;
+            if (savePcapToFile(path, &saveErr))
+                showNotice(QStringLiteral("pcap_saved"), QFileInfo(path).fileName());
+            else
+                showNotice(QStringLiteral("save_pcap_failed"), saveErr);
+        });
+}
+
+bool Backend::savePcapToFile(const QString &path, QString *errorOut) {
+    if (!hasRecordedPcap()) {
+        if (errorOut)
+            *errorOut = QStringLiteral("No recorded packet capture available.");
+        return false;
+    }
+    QFile src(m_recordedPcapPath);
+    if (!src.open(QIODevice::ReadOnly)) {
+        if (errorOut)
+            *errorOut = src.errorString();
+        return false;
+    }
+    QSaveFile dst(path);
+    dst.setDirectWriteFallback(false);
+    if (!dst.open(QIODevice::WriteOnly)) {
+        if (errorOut)
+            *errorOut = dst.errorString();
+        return false;
+    }
+    QByteArray buf(65536, Qt::Uninitialized);
+    while (!src.atEnd()) {
+        const qint64 n = src.read(buf.data(), buf.size());
+        if (n < 0 || dst.write(buf.constData(), n) != n) {
+            if (errorOut)
+                *errorOut = dst.errorString();
+            return false;
+        }
+    }
+    if (!dst.commit()) {
+        if (errorOut)
+            *errorOut = dst.errorString();
+        return false;
+    }
     return true;
 }
 

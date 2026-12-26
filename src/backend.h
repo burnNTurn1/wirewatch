@@ -10,6 +10,7 @@
 #include <QProcess>
 #include <QString>
 #include <QStringList>
+#include <QTemporaryDir>
 #include <QTimer>
 #include <QUrl>
 #include <QVariantList>
@@ -30,6 +31,7 @@ class Backend : public QObject {
     Q_PROPERTY(QString state READ state NOTIFY stateChanged)
     Q_PROPERTY(bool scanning READ scanning NOTIFY stateChanged)
     Q_PROPERTY(bool hasSessionData READ hasSessionData NOTIFY statsChanged)
+    Q_PROPERTY(bool hasRecordedPcap READ hasRecordedPcap NOTIFY stateChanged)
     Q_PROPERTY(int elapsedSeconds READ elapsedSeconds NOTIFY timerChanged)
     Q_PROPERTY(int remainingSeconds READ remainingSeconds NOTIFY timerChanged)
     Q_PROPERTY(double progress READ progress NOTIFY timerChanged)
@@ -51,6 +53,12 @@ class Backend : public QObject {
     Q_PROPERTY(int trackedFlowCount READ trackedFlowCount NOTIFY statsChanged)
     Q_PROPERTY(int uniqueDomainCount READ uniqueDomainCount NOTIFY statsChanged)
     Q_PROPERTY(int timelineBucketCount READ timelineBucketCount NOTIFY statsChanged)
+    Q_PROPERTY(int discoveredDeviceCount READ discoveredDeviceCount NOTIFY statsChanged)
+    Q_PROPERTY(int privacyAnomalyCount READ privacyAnomalyCount NOTIFY anomaliesChanged)
+    Q_PROPERTY(QVariantList networkNodes READ networkNodes NOTIFY statsChanged)
+    Q_PROPERTY(QVariantList networkEdges READ networkEdges NOTIFY statsChanged)
+    Q_PROPERTY(QString selectedDeviceIp READ selectedDeviceIp NOTIFY deviceSelectionChanged)
+    Q_PROPERTY(QVariantMap selectedDevice READ selectedDevice NOTIFY deviceSelectionChanged)
 
     Q_PROPERTY(QVariantList visibleAnomalies READ visibleAnomalies NOTIFY anomaliesChanged)
     Q_PROPERTY(int activeAnomalyCount READ activeAnomalyCount NOTIFY anomaliesChanged)
@@ -94,6 +102,7 @@ public:
     QString state() const { return m_state; }
     bool scanning() const { return m_state == QStringLiteral("scanning") || m_state == QStringLiteral("authorizing"); }
     bool hasSessionData() const { return m_engine.totalPackets() > 0 || m_state == QStringLiteral("completed"); }
+    bool hasRecordedPcap() const;
     int elapsedSeconds() const { return m_elapsedSeconds; }
     int remainingSeconds() const;
     double progress() const;
@@ -115,6 +124,12 @@ public:
     int trackedFlowCount() const { return m_engine.trackedFlowCount(); }
     int uniqueDomainCount() const { return m_engine.uniqueDomainCount(); }
     int timelineBucketCount() const { return m_engine.timelineBucketCount(); }
+    int discoveredDeviceCount() const { return m_engine.discoveredDeviceCount(); }
+    int privacyAnomalyCount() const { return m_engine.privacyAnomalyCount(); }
+    QVariantList networkNodes() const { return m_engine.networkNodes(); }
+    QVariantList networkEdges() const { return m_engine.networkEdges(); }
+    QString selectedDeviceIp() const { return m_selectedDeviceIp; }
+    QVariantMap selectedDevice() const;
 
     QVariantList visibleAnomalies() const;
     int activeAnomalyCount() const { return m_engine.activeAnomalyCount(); }
@@ -166,8 +181,11 @@ public:
 
     Q_INVOKABLE void openPcapDialog();
     Q_INVOKABLE bool loadPcapFile(const QString &path);
+    Q_INVOKABLE void savePcapDialog();
+    Q_INVOKABLE bool savePcapToFile(const QString &path, QString *errorOut = nullptr);
     Q_INVOKABLE void exportReportDialog();
     Q_INVOKABLE bool exportReportToFile(const QString &path, QString *errorOut = nullptr);
+    Q_INVOKABLE void selectDevice(const QString &ip);
 
     // Test hooks for deterministic capture helper and privilege behavior.
     void setCaptureHelperForTest(const QString &program, bool allowPkexec);
@@ -181,6 +199,7 @@ signals:
     void statsChanged();
     void anomaliesChanged();
     void selectionChanged();
+    void deviceSelectionChanged();
     void aiChanged();
     void statusNoticeChanged();
 
@@ -225,6 +244,9 @@ private:
     bool m_userStopped = false;
     bool m_allowPkexec = true;
     QString m_captureHelperOverride;
+    std::unique_ptr<QTemporaryDir> m_captureTempDir;
+    QString m_recordedPcapPath;
+    QString m_selectedDeviceIp;
 
     OllamaClient m_ollama;
     bool m_ollamaAvailable = false;

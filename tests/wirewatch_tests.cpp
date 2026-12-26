@@ -19,6 +19,7 @@
 #include "anomalyengine.h"
 #include "backend.h"
 #include "captureworker.h"
+#include "devicefingerprint.h"
 #include "filepicker.h"
 #include "ollamaclient.h"
 #include "packetparser.h"
@@ -303,9 +304,10 @@ public:
     QTcpServer server;
     QByteArray tagsJson = R"({"models":[{"name":"qwen3:4b-gpu"},{"name":"qwen3.5:9b"}]})";
     QByteArray chatJson =
-        QByteArray("{\"message\":{\"role\":\"assistant\",\"content\":\"{\\\"overall_verdict\\\":\\\"suspicious\\\",\\\"confidence\\\":\\\"high\\\",\\\"summary\\\":\\\"Detected active port scanning and an unexplained outbound upload on port 8888.\\\",\"},\"done\":false}\n")
+        QByteArray("{\"message\":{\"role\":\"assistant\",\"content\":\"{\\\"overall_verdict\\\":\\\"suspicious\\\",\\\"confidence\\\":\\\"high\\\",\\\"summary\\\":\\\"Detected active port scanning and excessive Roku telemetry on the LAN.\\\",\"},\"done\":false}\n")
+        + QByteArray("{\"message\":{\"role\":\"assistant\",\"content\":\"\\\"device_guesses\\\":[{\\\"ip\\\":\\\"192.0.2.15\\\",\\\"device_type\\\":\\\"Apple MacBook\\\",\\\"category\\\":\\\"computer\\\",\\\"confidence\\\":\\\"high\\\",\\\"reasoning\\\":\\\"Apple OUI and TTL 64.\\\",\\\"data_risk\\\":\\\"normal\\\"}],\"},\"done\":false}\n")
         + QByteArray("{\"message\":{\"role\":\"assistant\",\"content\":\"\\\"anomaly_reviews\\\":[{\\\"id\\\":\\\"A-001\\\",\\\"verdict\\\":\\\"malicious\\\",\\\"reason\\\":\\\"Sequential SYN probes across 18 ports indicate active reconnaissance.\\\",\\\"recommendation\\\":\\\"Block source host 198.51.100.42 at the firewall.\\\"}],\"},\"done\":false}\n")
-        + QByteArray("{\"message\":{\"role\":\"assistant\",\"content\":\"\\\"discovered_anomalies\\\":[{\\\"title\\\":\\\"Asymmetric upload to unknown port 8888\\\",\\\"severity\\\":\\\"high\\\",\\\"verdict\\\":\\\"suspicious\\\",\\\"src_ip\\\":\\\"192.0.2.15\\\",\\\"dst_ip\\\":\\\"203.0.113.88\\\",\\\"protocol\\\":\\\"TCP\\\",\\\"dst_port\\\":8888,\\\"reason\\\":\\\"Steady 120 KB outbound upload with minimal response on non-standard port 8888.\\\",\\\"recommendation\\\":\\\"Inspect which local process opened TCP port 8888 to 203.0.113.88.\\\"}]}\"},\"done\":true}\n");
+        + QByteArray("{\"message\":{\"role\":\"assistant\",\"content\":\"\\\"discovered_anomalies\\\":[{\\\"title\\\":\\\"Idle Roku ACR telemetry upload\\\",\\\"category\\\":\\\"privacy\\\",\\\"severity\\\":\\\"medium\\\",\\\"verdict\\\":\\\"suspicious\\\",\\\"src_ip\\\":\\\"192.0.2.20\\\",\\\"dst_ip\\\":\\\"203.0.113.88\\\",\\\"protocol\\\":\\\"TCP\\\",\\\"dst_port\\\":443,\\\"reason\\\":\\\"Smart TV sending periodic viewing logs to commercial tracker.\\\",\\\"recommendation\\\":\\\"Block scribe.logs.roku.com in DNS or firewall.\\\"}]}\"},\"done\":true}\n");
     QByteArray lastChatBody;
 
     bool start() {
@@ -402,6 +404,76 @@ private slots:
         QCOMPARE(arp.protocol, QString("ARP"));
         QCOMPARE(arp.arpSenderMac, QString("aa:bb:cc:01:02:03"));
         QCOMPARE(arp.arpSenderIp, QString("192.0.2.1"));
+    }
+
+    void passiveFingerprintingAndVendorTelemetryDetection() {
+        QCOMPARE(DeviceFingerprint::lookupOuiVendor("ac:de:48:00:11:22"), QString("Apple"));
+        QCOMPARE(DeviceFingerprint::lookupOuiVendor("b0:a7:37:aa:bb:cc"), QString("Roku"));
+        QVERIFY(DeviceFingerprint::isRandomizedMac("02:aa:bb:cc:dd:ee"));
+        QVERIFY(!DeviceFingerprint::isRandomizedMac("ac:de:48:00:11:22"));
+        QVERIFY(DeviceFingerprint::matchVendorTelemetryDomain("scribe.logs.roku.com").matched);
+        QVERIFY(DeviceFingerprint::matchVendorTelemetryDomain("events.data.microsoft.com").matched);
+        QVERIFY(!DeviceFingerprint::matchVendorTelemetryDomain("archlinux.org").matched);
+
+        // Minimal Ethernet + IPv4 + TCP + TLS ClientHello carrying SNI = scribe.logs.roku.com.
+        const QByteArray host = "scribe.logs.roku.com";
+        QByteArray sniExt;
+        sniExt.append('\x00'); sniExt.append('\x00');
+        const quint16 sniExtLen = static_cast<quint16>(host.size() + 5);
+        sniExt.append(static_cast<char>(sniExtLen >> 8)); sniExt.append(static_cast<char>(sniExtLen & 0xFF));
+        const quint16 listLen = static_cast<quint16>(host.size() + 3);
+        sniExt.append(static_cast<char>(listLen >> 8)); sniExt.append(static_cast<char>(listLen & 0xFF));
+        sniExt.append('\x00');
+        sniExt.append(static_cast<char>(host.size() >> 8)); sniExt.append(static_cast<char>(host.size() & 0xFF));
+        sniExt.append(host);
+
+        QByteArray chBody;
+        chBody.append('\x03'); chBody.append('\x03');
+        chBody.append(QByteArray(32, '\x11'));
+        chBody.append('\x00');
+        chBody.append('\x00'); chBody.append('\x02'); chBody.append('\x13'); chBody.append('\x01');
+        chBody.append('\x01'); chBody.append('\x00');
+        chBody.append(static_cast<char>(sniExt.size() >> 8)); chBody.append(static_cast<char>(sniExt.size() & 0xFF));
+        chBody.append(sniExt);
+
+        QByteArray hs;
+        hs.append('\x01'); hs.append('\x00');
+        hs.append(static_cast<char>(chBody.size() >> 8));
+        hs.append(static_cast<char>(chBody.size() & 0xFF));
+        hs.append(chBody);
+
+        QByteArray tlsRecord;
+        tlsRecord.append('\x16'); tlsRecord.append('\x03'); tlsRecord.append('\x01');
+        tlsRecord.append(static_cast<char>(hs.size() >> 8));
+        tlsRecord.append(static_cast<char>(hs.size() & 0xFF));
+        tlsRecord.append(hs);
+
+        QByteArray frame = makeEthIpv4Tcp({192, 0, 2, 20}, {203, 0, 113, 88}, 52000, 443, PacketSummary::TcpPsh | PacketSummary::TcpAck);
+        auto *b = reinterpret_cast<uint8_t *>(frame.data());
+        b[6] = 0xb0; b[7] = 0xa7; b[8] = 0x37; b[9] = 0x11; b[10] = 0x22; b[11] = 0x33;
+        b[22] = 64;
+        frame.append(tlsRecord);
+        const quint16 ipLen = static_cast<quint16>(frame.size() - 14);
+        frame[16] = static_cast<char>(ipLen >> 8);
+        frame[17] = static_cast<char>(ipLen & 0xFF);
+
+        PacketSummary pkt;
+        QVERIFY(PacketParser::parse(1, reinterpret_cast<const uint8_t *>(frame.constData()),
+                                    static_cast<uint32_t>(frame.size()), static_cast<uint32_t>(frame.size()),
+                                    1700000005000LL, &pkt));
+        QCOMPARE(pkt.srcMac, QString("b0:a7:37:11:22:33"));
+        QCOMPARE(pkt.ttl, quint8(64));
+        QCOMPARE(pkt.tlsSni, QString("scribe.logs.roku.com"));
+
+        AnomalyEngine engine;
+        engine.reset(QStringLiteral("eth0"), 1700000000000LL);
+        QVERIFY(engine.ingest(pkt));
+        QCOMPARE(engine.privacyAnomalyCount(), 1);
+        QCOMPARE(engine.anomalies().first().category, QString("privacy"));
+        QCOMPARE(engine.anomalies().first().type, QString("vendor_telemetry"));
+        QVERIFY(engine.networkNodes().size() >= 2);
+        QCOMPARE(engine.networkNodes().first().toMap().value("ouiVendor").toString(), QString("Roku"));
+        QCOMPARE(engine.networkEdges().size(), 1);
     }
 
     void anomalyEngineFlagsAllCoreAbnormalities() {
@@ -614,7 +686,18 @@ private slots:
         QTRY_VERIFY(backend.ollamaAvailable());
         QCOMPARE(backend.selectedModel(), QString("qwen3.5:9b"));
 
-        // Feed synthetic port scan packets, then run post-scan local AI analysis.
+        // Feed synthetic port scan + LAN host packets, then run post-scan local AI analysis.
+        PacketSummary lanHost;
+        lanHost.timestampMs = 1700000000000LL;
+        lanHost.wireLength = 128;
+        lanHost.protocol = QStringLiteral("TCP");
+        lanHost.srcMac = QStringLiteral("ac:de:48:00:11:22");
+        lanHost.srcIp = QStringLiteral("192.0.2.15");
+        lanHost.dstIp = QStringLiteral("203.0.113.10");
+        lanHost.dstPort = 443;
+        lanHost.ttl = 64;
+        backend.ingestPacketForTest(lanHost);
+
         for (quint16 p = 2000; p < 2018; ++p) {
             PacketSummary pkt;
             pkt.timestampMs = 1700000000000LL + p;
@@ -635,12 +718,14 @@ private slots:
         QCOMPARE(backend.aiModelUsed(), QString("qwen3.5:9b"));
         QVERIFY(backend.aiSummary().contains("port scanning"));
         QCOMPARE(backend.aiAdditionalFindings().size(), 1);
-        // The AI-discovered abnormality is promoted directly into the main Abnormalities list.
         QCOMPARE(backend.aiDiscoveredCount(), 1);
         QCOMPARE(backend.activeAnomalyCount(), 2);
         QCOMPARE(backend.visibleAnomalies().at(0).toMap().value("aiVerdict").toString(), QString("malicious"));
         QCOMPARE(backend.visibleAnomalies().at(1).toMap().value("aiDetected").toBool(), true);
-        QCOMPARE(backend.visibleAnomalies().at(1).toMap().value("dstPort").toInt(), 8888);
+        QCOMPARE(backend.visibleAnomalies().at(1).toMap().value("category").toString(), QString("privacy"));
+        backend.selectDevice(QStringLiteral("192.0.2.15"));
+        QCOMPARE(backend.selectedDevice().value("aiDeviceType").toString(), QString("Apple MacBook"));
+        QCOMPARE(backend.selectedDevice().value("category").toString(), QString("computer"));
 
         // Verify the JSON sent to Ollama requested streaming, think=false, dynamic num_ctx, and num_predict.
         const QJsonObject sent = QJsonDocument::fromJson(fake.lastChatBody).object();
@@ -649,8 +734,8 @@ private slots:
         QCOMPARE(sent.value("think").toBool(true), false);
         QVERIFY(sent.value("options").toObject().value("num_ctx").toInt() >= 4096);
         QVERIFY(sent.value("options").toObject().value("num_ctx").toInt() <= 16384);
-        QCOMPARE(sent.value("options").toObject().value("num_predict").toInt(), 1400);
-        QVERIFY(backend.aiTokensGenerated() >= 3);
+        QCOMPARE(sent.value("options").toObject().value("num_predict").toInt(), 1800);
+        QVERIFY(backend.aiTokensGenerated() >= 4);
 
         // Export full report atomically and verify it contains both digest and local AI review.
         const QString reportPath = dir.filePath("report.json");
@@ -697,8 +782,16 @@ private slots:
         Backend backend(nullptr, QUrl("http://127.0.0.1:1"), new FakeFilePicker, false);
         QVERIFY(backend.loadPcapFile(pcapPath));
         QCOMPARE(backend.state(), QString("completed"));
+        QVERIFY(backend.hasRecordedPcap());
         QCOMPARE(backend.totalPackets(), 20);
         QCOMPARE(backend.activeAnomalyCount(), 2);
+
+        const QString savedPcap = dir.filePath("saved-copy.pcap");
+        QVERIFY(backend.savePcapToFile(savedPcap));
+        QVERIFY(QFileInfo(savedPcap).size() == QFileInfo(pcapPath).size());
+        AnomalyEngine reloadEngine;
+        QVERIFY(CaptureWorker::analyzePcapFile(savedPcap, &reloadEngine));
+        QCOMPARE(reloadEngine.totalPackets(), 20);
 
         backend.dismissSelected();
         QCOMPARE(backend.activeAnomalyCount(), 1);
@@ -973,15 +1066,17 @@ private slots:
         QTRY_COMPARE(backend.aiVerdict(), QString("suspicious"));
         QCOMPARE(backend.activeAnomalyCount(), 2);
 
-        // Down selects anomaly & switches to detail tab; D dismisses; Ctrl+Z undoes.
-        QTest::keyClick(window, Qt::Key_Down);
+        // M opens Network map tab (index 1); Down selects anomaly & switches to detail tab (index 2).
+        QTest::keyClick(window, Qt::Key_M);
         QCOMPARE(window->property("detailTab").toInt(), 1);
+        QTest::keyClick(window, Qt::Key_Down);
+        QCOMPARE(window->property("detailTab").toInt(), 2);
         QTest::keyClick(window, Qt::Key_D);
         QCOMPARE(backend.activeAnomalyCount(), 1);
         QTest::keyClick(window, Qt::Key_Z, Qt::ControlModifier);
         QCOMPARE(backend.activeAnomalyCount(), 2);
 
-        // Tab toggles back to overview; ? opens shortcuts overlay; Escape closes it.
+        // Tab cycles from detail (2) back to overview (0); ? opens shortcuts overlay; Escape closes it.
         QTest::keyClick(window, Qt::Key_Tab);
         QCOMPARE(window->property("detailTab").toInt(), 0);
 

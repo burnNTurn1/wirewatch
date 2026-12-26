@@ -1,5 +1,7 @@
 #include "anomalyengine.h"
 
+#include "devicefingerprint.h"
+
 #include <QDateTime>
 #include <QJsonArray>
 
@@ -30,10 +32,12 @@ constexpr double SpikeMultiplier = 4.0;
 
 constexpr int MaxAnomalies = 500;
 constexpr int MaxTrackedHosts = 2048;
+constexpr int MaxTrackedDevices = 512;
+constexpr int MaxTrackedEdges = 1024;
 constexpr int MaxTrackedFlows = 4096;
 constexpr int MaxTrackedDomains = 4096;
 constexpr int MaxWindowKeys = 2048;
-constexpr size_t MaxTimelineMinutes = 240; // Up to 4 hours at 1-minute resolution
+constexpr size_t MaxTimelineMinutes = 240;
 
 bool isSuspiciousPort(quint16 port, QString *serviceName) {
     switch (port) {
@@ -87,10 +91,63 @@ bool isCommonDesktopPort(quint16 port) {
 
 bool isMulticastOrBroadcast(const QString &ip) {
     return ip.isEmpty()
+        || ip == QStringLiteral("0.0.0.0")
         || ip == QStringLiteral("255.255.255.255")
         || ip.startsWith(QStringLiteral("224."))
         || ip.startsWith(QStringLiteral("239."))
         || ip.startsWith(QStringLiteral("ff0"));
+}
+
+QStringList sortedLimited(const QSet<QString> &set, int limit) {
+    QStringList list = set.values();
+    list.sort();
+    if (list.size() > limit)
+        list = list.mid(0, limit);
+    return list;
+}
+
+QString heuristicDeviceLabel(const DeviceNode &d) {
+    if (!d.aiDeviceType.isEmpty())
+        return d.aiDeviceType;
+    if (d.isGateway)
+        return QStringLiteral("Gateway / Router");
+    if (!d.hostname.isEmpty())
+        return d.hostname;
+    if (!d.ouiVendor.isEmpty() && d.ouiVendor != QStringLiteral("Private / Randomized MAC"))
+        return d.ouiVendor;
+    if (!d.isLocal) {
+        if (!d.sniHosts.isEmpty())
+            return sortedLimited(d.sniHosts, 1).first();
+        return QStringLiteral("External host");
+    }
+    return QStringLiteral("LAN device");
+}
+
+QString heuristicCategory(const DeviceNode &d) {
+    if (!d.aiCategory.isEmpty())
+        return d.aiCategory;
+    if (d.isGateway)
+        return QStringLiteral("router");
+    if (!d.isLocal)
+        return QStringLiteral("external");
+    const QString vendor = d.ouiVendor.toLower();
+    if (vendor.contains(QStringLiteral("roku")) || vendor.contains(QStringLiteral("lg"))
+        || vendor.contains(QStringLiteral("sonos")))
+        return QStringLiteral("tv");
+    if (vendor.contains(QStringLiteral("espressif")) || vendor.contains(QStringLiteral("hue"))
+        || vendor.contains(QStringLiteral("raspberry")))
+        return QStringLiteral("iot");
+    if (vendor.contains(QStringLiteral("apple")) || vendor.contains(QStringLiteral("intel")))
+        return QStringLiteral("computer");
+    for (const QString &svc : d.mdnsServices) {
+        if (svc.contains(QStringLiteral("_ipp")) || svc.contains(QStringLiteral("_printer")))
+            return QStringLiteral("printer");
+        if (svc.contains(QStringLiteral("_airplay")) || svc.contains(QStringLiteral("_googlecast")))
+            return QStringLiteral("tv");
+        if (svc.contains(QStringLiteral("_hap")))
+            return QStringLiteral("iot");
+    }
+    return QStringLiteral("unknown");
 }
 
 QJsonObject flowToJson(const FlowStats &f) {
@@ -121,6 +178,7 @@ QVariantMap AnomalyRecord::toVariantMap() const {
     return {
         {QStringLiteral("id"), id},
         {QStringLiteral("type"), type},
+        {QStringLiteral("category"), category.isEmpty() ? QStringLiteral("intrusion") : category},
         {QStringLiteral("severity"), severity},
         {QStringLiteral("title"), title},
         {QStringLiteral("detail"), detail},
@@ -144,6 +202,7 @@ QJsonObject AnomalyRecord::toJson() const {
     QJsonObject obj;
     obj.insert(QStringLiteral("id"), id);
     obj.insert(QStringLiteral("type"), type);
+    obj.insert(QStringLiteral("category"), category.isEmpty() ? QStringLiteral("intrusion") : category);
     obj.insert(QStringLiteral("severity"), severity);
     obj.insert(QStringLiteral("title"), title);
     obj.insert(QStringLiteral("detail"), detail);
@@ -162,6 +221,111 @@ QJsonObject AnomalyRecord::toJson() const {
         obj.insert(QStringLiteral("ai_recommendation"), aiRecommendation);
     }
     return obj;
+}
+
+QVariantMap DeviceNode::toVariantMap() const {
+    QList<quint16> pList = ports.values();
+    std::sort(pList.begin(), pList.end());
+    QStringList portStrs;
+    for (int i = 0; i < std::min<int>(8, pList.size()); ++i)
+        portStrs << QString::number(pList[i]);
+
+    const QString risk = !aiDataRisk.isEmpty()
+        ? aiDataRisk
+        : (intrusionCount > 0 ? QStringLiteral("suspicious")
+           : (privacyCount > 0 ? QStringLiteral("chatty_vendor") : QStringLiteral("normal")));
+
+    return {
+        {QStringLiteral("ip"), ip},
+        {QStringLiteral("mac"), mac},
+        {QStringLiteral("ouiVendor"), ouiVendor},
+        {QStringLiteral("isPrivateMac"), isPrivateMac},
+        {QStringLiteral("hostname"), hostname},
+        {QStringLiteral("dhcpVendor"), dhcpVendor},
+        {QStringLiteral("isLocal"), isLocal},
+        {QStringLiteral("isGateway"), isGateway},
+        {QStringLiteral("maxTtl"), maxTtl},
+        {QStringLiteral("osHint"), osHint},
+        {QStringLiteral("label"), heuristicDeviceLabel(*this)},
+        {QStringLiteral("category"), heuristicCategory(*this)},
+        {QStringLiteral("mdnsServices"), sortedLimited(mdnsServices, 6)},
+        {QStringLiteral("queriedDomains"), sortedLimited(queriedDomains, 10)},
+        {QStringLiteral("sniHosts"), sortedLimited(sniHosts, 10)},
+        {QStringLiteral("telemetryDomains"), sortedLimited(telemetryDomains, 10)},
+        {QStringLiteral("ports"), portStrs.join(QStringLiteral(", "))},
+        {QStringLiteral("protocols"), sortedLimited(protocols, 6).join(QStringLiteral(", "))},
+        {QStringLiteral("bytesSent"), bytesSent},
+        {QStringLiteral("bytesRecv"), bytesRecv},
+        {QStringLiteral("totalBytes"), bytesSent + bytesRecv},
+        {QStringLiteral("packets"), packets},
+        {QStringLiteral("intrusionCount"), intrusionCount},
+        {QStringLiteral("privacyCount"), privacyCount},
+        {QStringLiteral("aiDeviceType"), aiDeviceType},
+        {QStringLiteral("aiCategory"), aiCategory},
+        {QStringLiteral("aiConfidence"), aiConfidence},
+        {QStringLiteral("aiReasoning"), aiReasoning},
+        {QStringLiteral("dataRisk"), risk},
+    };
+}
+
+QJsonObject DeviceNode::toJson() const {
+    QList<quint16> pList = ports.values();
+    std::sort(pList.begin(), pList.end());
+    QJsonArray portArr;
+    for (int i = 0; i < std::min<int>(10, pList.size()); ++i)
+        portArr.append(pList[i]);
+
+    QJsonObject obj;
+    obj.insert(QStringLiteral("ip"), ip);
+    if (!mac.isEmpty())
+        obj.insert(QStringLiteral("mac"), mac);
+    if (!ouiVendor.isEmpty())
+        obj.insert(QStringLiteral("oui_vendor"), ouiVendor);
+    if (isPrivateMac)
+        obj.insert(QStringLiteral("private_mac"), true);
+    if (!hostname.isEmpty())
+        obj.insert(QStringLiteral("hostname"), hostname);
+    if (!dhcpVendor.isEmpty())
+        obj.insert(QStringLiteral("dhcp_vendor"), dhcpVendor);
+    obj.insert(QStringLiteral("is_local"), isLocal);
+    if (isGateway)
+        obj.insert(QStringLiteral("is_gateway"), true);
+    if (maxTtl > 0)
+        obj.insert(QStringLiteral("max_ttl"), maxTtl);
+    if (!osHint.isEmpty())
+        obj.insert(QStringLiteral("os_hint"), osHint);
+    if (!mdnsServices.isEmpty())
+        obj.insert(QStringLiteral("mdns_services"), QJsonArray::fromStringList(sortedLimited(mdnsServices, 6)));
+    if (!queriedDomains.isEmpty())
+        obj.insert(QStringLiteral("dns_domains"), QJsonArray::fromStringList(sortedLimited(queriedDomains, 10)));
+    if (!sniHosts.isEmpty())
+        obj.insert(QStringLiteral("tls_sni"), QJsonArray::fromStringList(sortedLimited(sniHosts, 10)));
+    if (!telemetryDomains.isEmpty())
+        obj.insert(QStringLiteral("telemetry_domains"), QJsonArray::fromStringList(sortedLimited(telemetryDomains, 8)));
+    obj.insert(QStringLiteral("ports"), portArr);
+    obj.insert(QStringLiteral("bytes_sent"), bytesSent);
+    obj.insert(QStringLiteral("bytes_recv"), bytesRecv);
+    obj.insert(QStringLiteral("packets"), packets);
+    if (!aiDeviceType.isEmpty()) {
+        obj.insert(QStringLiteral("ai_device_type"), aiDeviceType);
+        obj.insert(QStringLiteral("ai_category"), aiCategory);
+        obj.insert(QStringLiteral("ai_confidence"), aiConfidence);
+        obj.insert(QStringLiteral("ai_reasoning"), aiReasoning);
+        obj.insert(QStringLiteral("ai_data_risk"), aiDataRisk);
+    }
+    return obj;
+}
+
+QVariantMap NetworkEdge::toVariantMap() const {
+    return {
+        {QStringLiteral("srcIp"), srcIp},
+        {QStringLiteral("dstIp"), dstIp},
+        {QStringLiteral("bytes"), bytes},
+        {QStringLiteral("packets"), packets},
+        {QStringLiteral("protocols"), sortedLimited(protocols, 4).join(QStringLiteral(", "))},
+        {QStringLiteral("hasTelemetry"), hasTelemetry},
+        {QStringLiteral("hasAnomaly"), hasAnomaly},
+    };
 }
 
 double AnomalyEngine::shannonEntropy(const QString &text) {
@@ -195,6 +359,8 @@ void AnomalyEngine::reset(const QString &interfaceName, qint64 startMs) {
     m_baselinePacketsPerSec = 0.0;
     m_protocolCounts.clear();
     m_hosts.clear();
+    m_devices.clear();
+    m_edges.clear();
     m_flows.clear();
     m_dnsStats.clear();
     m_icmpTypeCounts.clear();
@@ -215,14 +381,137 @@ void AnomalyEngine::reset(const QString &interfaceName, qint64 startMs) {
     m_lastPruneMs = startMs;
 }
 
+void AnomalyEngine::recordDeviceAndEdge(const PacketSummary &pkt, const QString &proto) {
+    auto ensureDevice = [&](const QString &ip) -> DeviceNode * {
+        if (ip.isEmpty() || isMulticastOrBroadcast(ip))
+            return nullptr;
+        auto it = m_devices.find(ip);
+        if (it == m_devices.end()) {
+            if (m_devices.size() >= MaxTrackedDevices)
+                return nullptr;
+            DeviceNode node;
+            node.ip = ip;
+            node.isLocal = DeviceFingerprint::isPrivateOrLocalIp(ip);
+            node.isGateway = DeviceFingerprint::isLikelyGatewayIp(ip);
+            it = m_devices.insert(ip, node);
+        }
+        return &it.value();
+    };
+
+    DeviceNode *src = ensureDevice(pkt.srcIp);
+    DeviceNode *dst = ensureDevice(pkt.dstIp);
+
+    if (src) {
+        src->bytesSent += pkt.wireLength;
+        src->packets += 1;
+        if (src->protocols.size() < 8)
+            src->protocols.insert(proto);
+        if (pkt.dstPort > 0 && src->ports.size() < 16)
+            src->ports.insert(pkt.dstPort);
+
+        // Only trust Ethernet source MAC for LAN hosts (external IPs share the router's MAC).
+        const QString effectiveMac = !pkt.arpSenderMac.isEmpty() ? pkt.arpSenderMac : pkt.srcMac;
+        if (src->isLocal && !effectiveMac.isEmpty()
+            && effectiveMac != QStringLiteral("00:00:00:00:00:00")
+            && effectiveMac != QStringLiteral("ff:ff:ff:ff:ff:ff")) {
+            src->mac = effectiveMac;
+            src->isPrivateMac = DeviceFingerprint::isRandomizedMac(effectiveMac);
+            const QString vendor = DeviceFingerprint::lookupOuiVendor(effectiveMac);
+            if (!vendor.isEmpty())
+                src->ouiVendor = vendor;
+        }
+        if (pkt.ttl > src->maxTtl) {
+            src->maxTtl = pkt.ttl;
+            src->osHint = DeviceFingerprint::guessOsFromTtl(src->maxTtl);
+        }
+        if (!pkt.dhcpHostname.isEmpty())
+            src->hostname = pkt.dhcpHostname;
+        if (!pkt.dhcpVendor.isEmpty())
+            src->dhcpVendor = pkt.dhcpVendor;
+        if (proto == QStringLiteral("mDNS") && !pkt.dnsQuery.isEmpty()) {
+            if (src->mdnsServices.size() < 8)
+                src->mdnsServices.insert(pkt.dnsQuery);
+            if (src->hostname.isEmpty() && pkt.dnsQuery.endsWith(QStringLiteral(".local"))
+                && !pkt.dnsQuery.startsWith(QChar('_'))) {
+                src->hostname = pkt.dnsQuery;
+            }
+        }
+        if (proto == QStringLiteral("DNS") && pkt.isDnsQuery && !pkt.dnsQuery.isEmpty()
+            && src->queriedDomains.size() < 15) {
+            src->queriedDomains.insert(pkt.dnsQuery);
+        }
+        if (!pkt.tlsSni.isEmpty() && src->sniHosts.size() < 15)
+            src->sniHosts.insert(pkt.tlsSni);
+    }
+
+    if (dst) {
+        dst->bytesRecv += pkt.wireLength;
+        dst->packets += 1;
+        if (dst->protocols.size() < 8)
+            dst->protocols.insert(proto);
+        if (pkt.dstPort > 0 && dst->ports.size() < 16)
+            dst->ports.insert(pkt.dstPort);
+        if (!pkt.tlsSni.isEmpty() && dst->sniHosts.size() < 15)
+            dst->sniHosts.insert(pkt.tlsSni);
+        if (dst->isLocal && pkt.dstPort == 53 && DeviceFingerprint::isLikelyGatewayIp(dst->ip))
+            dst->isGateway = true;
+    }
+
+    // Build undirected topology edge between the two endpoints.
+    if (src && dst && pkt.srcIp != pkt.dstIp) {
+        const QString a = pkt.srcIp < pkt.dstIp ? pkt.srcIp : pkt.dstIp;
+        const QString b = pkt.srcIp < pkt.dstIp ? pkt.dstIp : pkt.srcIp;
+        const QString edgeKey = a + QStringLiteral("<->") + b;
+        auto it = m_edges.find(edgeKey);
+        if (it == m_edges.end() && m_edges.size() < MaxTrackedEdges) {
+            NetworkEdge edge;
+            edge.srcIp = a;
+            edge.dstIp = b;
+            it = m_edges.insert(edgeKey, edge);
+        }
+        if (it != m_edges.end()) {
+            it->bytes += pkt.wireLength;
+            it->packets += 1;
+            if (it->protocols.size() < 6)
+                it->protocols.insert(proto);
+        }
+    }
+}
+
+bool AnomalyEngine::checkVendorTelemetry(const PacketSummary &pkt, const QString &domain, const QString &sourceProto) {
+    if (domain.isEmpty())
+        return false;
+    const TelemetryMatch m = DeviceFingerprint::matchVendorTelemetryDomain(domain);
+    if (!m.matched)
+        return false;
+
+    if (auto it = m_devices.find(pkt.srcIp); it != m_devices.end() && it->telemetryDomains.size() < 15)
+        it->telemetryDomains.insert(domain);
+
+    if (!pkt.srcIp.isEmpty() && !pkt.dstIp.isEmpty()) {
+        const QString a = pkt.srcIp < pkt.dstIp ? pkt.srcIp : pkt.dstIp;
+        const QString b = pkt.srcIp < pkt.dstIp ? pkt.dstIp : pkt.srcIp;
+        if (auto eit = m_edges.find(a + QStringLiteral("<->") + b); eit != m_edges.end())
+            eit->hasTelemetry = true;
+    }
+
+    const QString severity = (m.kind == QStringLiteral("smart_tv_acr"))
+        ? QStringLiteral("medium") : QStringLiteral("low");
+    const QString detail = QStringLiteral("%1 contacted commercial %2 endpoint %3 (%4) via %5.")
+        .arg(pkt.srcIp.isEmpty() ? m_interfaceName : pkt.srcIp, m.vendor, domain, m.kind, sourceProto);
+    const QString evidence = QStringLiteral("%1 -> %2 (%3)").arg(pkt.srcIp, domain, sourceProto);
+    const QString key = QStringLiteral("telemetry:%1:%2").arg(pkt.srcIp, m.vendor.toLower());
+    return recordAnomaly(key, QStringLiteral("vendor_telemetry"), QStringLiteral("privacy"), severity,
+                         QStringLiteral("Commercial telemetry (%1)").arg(m.vendor), detail,
+                         pkt.srcIp, pkt.dstIp, sourceProto, pkt.dstPort, pkt.timestampMs, evidence);
+}
+
 void AnomalyEngine::recordFlow(const PacketSummary &pkt, const QString &proto, bool isSynOnly, bool isRst) {
     if (pkt.srcIp.isEmpty() || pkt.dstIp.isEmpty() || isMulticastOrBroadcast(pkt.dstIp))
         return;
     if (proto != QStringLiteral("TCP") && proto != QStringLiteral("UDP") && proto != QStringLiteral("DNS"))
         return;
 
-    // Pair bidirectional traffic under the service-side port (smaller port or SYN destination)
-    // so bytes_out vs bytes_in accurately reflects upload/download asymmetry.
     QString clientIp = pkt.srcIp;
     QString serverIp = pkt.dstIp;
     quint16 servicePort = pkt.dstPort;
@@ -300,10 +589,10 @@ void AnomalyEngine::recordTimeline(const PacketSummary &pkt, const QString &prot
         cur.uniqueHosts.insert(pkt.dstIp);
 }
 
-bool AnomalyEngine::recordAnomaly(const QString &key, const QString &type, const QString &severity,
-                                  const QString &title, const QString &detail, const QString &srcIp,
-                                  const QString &dstIp, const QString &protocol, int dstPort,
-                                  qint64 timestampMs, const QString &evidenceLine) {
+bool AnomalyEngine::recordAnomaly(const QString &key, const QString &type, const QString &category,
+                                  const QString &severity, const QString &title, const QString &detail,
+                                  const QString &srcIp, const QString &dstIp, const QString &protocol,
+                                  int dstPort, qint64 timestampMs, const QString &evidenceLine) {
     if (m_anomalyIndexByKey.contains(key)) {
         AnomalyRecord &existing = m_anomalies[m_anomalyIndexByKey.value(key)];
         existing.lastSeenMs = timestampMs;
@@ -326,6 +615,7 @@ bool AnomalyEngine::recordAnomaly(const QString &key, const QString &type, const
     rec.id = QStringLiteral("A-%1").arg(m_nextAnomalyNumber++, 3, 10, QChar('0'));
     rec.key = key;
     rec.type = type;
+    rec.category = category;
     rec.severity = severity;
     rec.title = title;
     rec.detail = detail;
@@ -338,6 +628,23 @@ bool AnomalyEngine::recordAnomaly(const QString &key, const QString &type, const
     rec.hitCount = 1;
     if (!evidenceLine.isEmpty())
         rec.evidence.append(evidenceLine);
+
+    if (auto it = m_devices.find(srcIp); it != m_devices.end()) {
+        if (category == QStringLiteral("privacy"))
+            it->privacyCount += 1;
+        else
+            it->intrusionCount += 1;
+    }
+    if (!srcIp.isEmpty() && !dstIp.isEmpty()) {
+        const QString a = srcIp < dstIp ? srcIp : dstIp;
+        const QString b = srcIp < dstIp ? dstIp : srcIp;
+        if (auto eit = m_edges.find(a + QStringLiteral("<->") + b); eit != m_edges.end()) {
+            if (category == QStringLiteral("privacy"))
+                eit->hasTelemetry = true;
+            else
+                eit->hasAnomaly = true;
+        }
+    }
 
     m_anomalyIndexByKey.insert(key, m_anomalies.size());
     m_anomalies.append(rec);
@@ -385,9 +692,9 @@ void AnomalyEngine::flushSecondBucket(const RateBucket &bucket) {
                 .arg(bucket.second)
                 .arg(m_currentBytesPerSec / 1024.0, 0, 'f', 1)
                 .arg(bucket.packets);
-            recordAnomaly(QStringLiteral("traffic_spike"), QStringLiteral("traffic_spike"), severity,
-                          QStringLiteral("Traffic rate spike"), detail, m_interfaceName, QString(),
-                          QStringLiteral("ALL"), 0, bucket.second * 1000, evidence);
+            recordAnomaly(QStringLiteral("traffic_spike"), QStringLiteral("traffic_spike"),
+                          QStringLiteral("intrusion"), severity, QStringLiteral("Traffic rate spike"),
+                          detail, m_interfaceName, QString(), QStringLiteral("ALL"), 0, bucket.second * 1000, evidence);
         }
     }
 
@@ -463,7 +770,6 @@ bool AnomalyEngine::ingest(const PacketSummary &pkt) {
     const bool isAck = isTcp && ((pkt.tcpFlags & PacketSummary::TcpAck) != 0);
     const bool isRst = isTcp && ((pkt.tcpFlags & PacketSummary::TcpRst) != 0);
 
-    // Track per-second throughput buckets for live stats and spike detection.
     const qint64 sec = ts / 1000;
     if (m_activeBucket.second == 0) {
         m_activeBucket.second = sec;
@@ -479,6 +785,7 @@ bool AnomalyEngine::ingest(const PacketSummary &pkt) {
     m_currentBytesPerSec = std::max(m_currentBytesPerSec, static_cast<double>(m_activeBucket.bytes));
     m_currentPacketsPerSec = std::max(m_currentPacketsPerSec, static_cast<double>(m_activeBucket.packets));
 
+    recordDeviceAndEdge(pkt, proto);
     recordFlow(pkt, proto, isSynOnly, isRst);
     recordTimeline(pkt, proto, isSynOnly, isRst);
 
@@ -506,6 +813,10 @@ bool AnomalyEngine::ingest(const PacketSummary &pkt) {
 
     bool triggered = false;
 
+    // 0. Commercial vendor telemetry / tracking via TLS SNI (even over DoH).
+    if (!pkt.tlsSni.isEmpty())
+        triggered |= checkVendorTelemetry(pkt, pkt.tlsSni, QStringLiteral("TLS"));
+
     // 1. ARP spoofing / MAC-IP conflict.
     if (proto == QStringLiteral("ARP") && !pkt.arpSenderIp.isEmpty() && !pkt.arpSenderMac.isEmpty()
         && pkt.arpSenderIp != QStringLiteral("0.0.0.0")) {
@@ -520,14 +831,14 @@ bool AnomalyEngine::ingest(const PacketSummary &pkt) {
             const QString evidence = QStringLiteral("ARP op=%1: %2 -> %3 (was %4)")
                 .arg(pkt.arpOp).arg(pkt.arpSenderIp, pkt.arpSenderMac, oldMac);
             triggered |= recordAnomaly(QStringLiteral("arp_spoof:") + pkt.arpSenderIp,
-                                       QStringLiteral("arp_spoof"), QStringLiteral("high"),
+                                       QStringLiteral("arp_spoof"), QStringLiteral("intrusion"), QStringLiteral("high"),
                                        QStringLiteral("ARP address conflict"), detail,
                                        pkt.arpSenderIp, pkt.dstIp, QStringLiteral("ARP"), 0, ts, evidence);
         }
         m_arpTable.insert(pkt.arpSenderIp, pkt.arpSenderMac);
     }
 
-    // 2. Port scan detection (many distinct destination ports from one source in 60s).
+    // 2. Port scan detection.
     if (!pkt.srcIp.isEmpty() && pkt.dstPort > 0 && (isSynOnly || proto == QStringLiteral("UDP"))) {
         auto &win = m_portScanWindow[pkt.srcIp];
         win.push_back(TimedPort{ts, pkt.dstPort});
@@ -547,7 +858,7 @@ bool AnomalyEngine::ingest(const PacketSummary &pkt) {
             const QString evidence = QStringLiteral("%1 -> %2:%3 (%4)")
                 .arg(pkt.srcIp, pkt.dstIp).arg(pkt.dstPort).arg(proto);
             triggered |= recordAnomaly(QStringLiteral("port_scan:") + pkt.srcIp,
-                                       QStringLiteral("port_scan"), QStringLiteral("high"),
+                                       QStringLiteral("port_scan"), QStringLiteral("intrusion"), QStringLiteral("high"),
                                        QStringLiteral("Port scan detected"), detail,
                                        pkt.srcIp, pkt.dstIp, proto, pkt.dstPort, ts, evidence);
         }
@@ -569,7 +880,7 @@ bool AnomalyEngine::ingest(const PacketSummary &pkt) {
             const QString evidence = QStringLiteral("SYN burst %1 -> %2:%3")
                 .arg(pkt.srcIp, pkt.dstIp).arg(pkt.dstPort);
             triggered |= recordAnomaly(QStringLiteral("syn_flood:") + pkt.srcIp,
-                                       QStringLiteral("syn_flood"), QStringLiteral("high"),
+                                       QStringLiteral("syn_flood"), QStringLiteral("intrusion"), QStringLiteral("high"),
                                        QStringLiteral("TCP SYN flood burst"), detail,
                                        pkt.srcIp, pkt.dstIp, QStringLiteral("TCP"), pkt.dstPort, ts, evidence);
         }
@@ -580,8 +891,10 @@ bool AnomalyEngine::ingest(const PacketSummary &pkt) {
             acks.pop_front();
     }
 
-    // 4. DNS telemetry & anomalies (long/high-entropy domains and bursts).
+    // 4. DNS telemetry, commercial vendor tracking, and DNS tunneling/bursts.
     if (proto == QStringLiteral("DNS") && pkt.isDnsQuery && !pkt.dnsQuery.isEmpty()) {
+        triggered |= checkVendorTelemetry(pkt, pkt.dnsQuery, QStringLiteral("DNS"));
+
         const QStringList labels = pkt.dnsQuery.split(QChar('.'), Qt::SkipEmptyParts);
         QString longestLabel;
         for (const QString &lbl : labels) {
@@ -613,7 +926,7 @@ bool AnomalyEngine::ingest(const PacketSummary &pkt) {
             const QString domainKey = labels.size() >= 2
                 ? labels.mid(labels.size() - 2).join(QChar('.')) : pkt.dnsQuery;
             triggered |= recordAnomaly(QStringLiteral("dns_tunnel:") + domainKey,
-                                       QStringLiteral("dns_anomaly"), severity,
+                                       QStringLiteral("dns_anomaly"), QStringLiteral("intrusion"), severity,
                                        QStringLiteral("Suspicious DNS query"), detail,
                                        pkt.srcIp, pkt.dstIp, QStringLiteral("DNS"), 53, ts, evidence);
         }
@@ -628,14 +941,14 @@ bool AnomalyEngine::ingest(const PacketSummary &pkt) {
                     .arg(pkt.srcIp).arg(qwin.size()).arg(pkt.dnsQuery.left(64));
                 const QString evidence = QStringLiteral("DNS query: %1").arg(pkt.dnsQuery.left(96));
                 triggered |= recordAnomaly(QStringLiteral("dns_burst:") + pkt.srcIp,
-                                           QStringLiteral("dns_anomaly"), QStringLiteral("medium"),
+                                           QStringLiteral("dns_anomaly"), QStringLiteral("intrusion"), QStringLiteral("medium"),
                                            QStringLiteral("DNS query burst"), detail,
                                            pkt.srcIp, pkt.dstIp, QStringLiteral("DNS"), 53, ts, evidence);
             }
         }
     }
 
-    // 5. Host sweep (one source contacting many distinct IPs on the same port or ICMP echo).
+    // 5. Host sweep.
     const bool isIcmpEcho = (proto == QStringLiteral("ICMP") && pkt.icmpType == 8)
         || (proto == QStringLiteral("ICMPv6") && pkt.icmpType == 128);
     if (!pkt.srcIp.isEmpty() && !pkt.dstIp.isEmpty() && !isMulticastOrBroadcast(pkt.dstIp)
@@ -655,13 +968,13 @@ bool AnomalyEngine::ingest(const PacketSummary &pkt) {
                 .arg(pkt.srcIp).arg(distinctIps.size()).arg(targetDesc);
             const QString evidence = QStringLiteral("%1 -> %2 (%3)").arg(pkt.srcIp, pkt.dstIp, targetDesc);
             triggered |= recordAnomaly(QStringLiteral("host_sweep:") + sweepKey,
-                                       QStringLiteral("host_sweep"), QStringLiteral("medium"),
+                                       QStringLiteral("host_sweep"), QStringLiteral("intrusion"), QStringLiteral("medium"),
                                        QStringLiteral("Network host sweep"), detail,
                                        pkt.srcIp, pkt.dstIp, proto, pkt.dstPort, ts, evidence);
         }
     }
 
-    // 6. Periodic beaconing (regular connection intervals with low jitter).
+    // 6. Periodic beaconing.
     if (isSynOnly && !pkt.dstIp.isEmpty() && pkt.dstPort > 0 && !isMulticastOrBroadcast(pkt.dstIp)) {
         const QString bKey = pkt.srcIp + QStringLiteral("->") + pkt.dstIp + QChar(':') + QString::number(pkt.dstPort);
         auto &times = m_beaconWindow[bKey];
@@ -691,7 +1004,7 @@ bool AnomalyEngine::ingest(const PacketSummary &pkt) {
                             .arg(mean, 0, 'f', 1).arg(cv * 100.0, 0, 'f', 1);
                         const QString evidence = QStringLiteral("%1 intervals, avg %2s").arg(deltas.size()).arg(mean, 0, 'f', 1);
                         triggered |= recordAnomaly(QStringLiteral("beacon:") + bKey,
-                                                   QStringLiteral("beaconing"), QStringLiteral("medium"),
+                                                   QStringLiteral("beaconing"), QStringLiteral("intrusion"), QStringLiteral("medium"),
                                                    QStringLiteral("Periodic beaconing pattern"), detail,
                                                    pkt.srcIp, pkt.dstIp, QStringLiteral("TCP"), pkt.dstPort, ts, evidence);
                     }
@@ -714,7 +1027,7 @@ bool AnomalyEngine::ingest(const PacketSummary &pkt) {
             const QString evidence = QStringLiteral("%1:%2 -> %3:%4")
                 .arg(pkt.srcIp).arg(pkt.srcPort).arg(pkt.dstIp).arg(pkt.dstPort);
             triggered |= recordAnomaly(QStringLiteral("sus_port:%1:%2:%3").arg(pkt.srcIp, pkt.dstIp).arg(flaggedPort),
-                                       QStringLiteral("suspicious_port"), QStringLiteral("medium"),
+                                       QStringLiteral("suspicious_port"), QStringLiteral("intrusion"), QStringLiteral("medium"),
                                        QStringLiteral("High-risk port traffic (%1)").arg(svc), detail,
                                        pkt.srcIp, pkt.dstIp, proto, flaggedPort, ts, evidence);
         }
@@ -733,13 +1046,32 @@ bool AnomalyEngine::ingest(const PacketSummary &pkt) {
             const QString evidence = QStringLiteral("%1 -> %2 (%3)")
                 .arg(pkt.srcIp, pkt.dstIp, isRst ? QStringLiteral("TCP RST") : QStringLiteral("ICMP Unreachable"));
             triggered |= recordAnomaly(QStringLiteral("rst_storm"), QStringLiteral("rst_storm"),
-                                       QStringLiteral("low"), QStringLiteral("Connection reset storm"),
-                                       detail, pkt.srcIp, pkt.dstIp, proto, pkt.dstPort, ts, evidence);
+                                       QStringLiteral("intrusion"), QStringLiteral("low"),
+                                       QStringLiteral("Connection reset storm"), detail,
+                                       pkt.srcIp, pkt.dstIp, proto, pkt.dstPort, ts, evidence);
         }
     }
 
     pruneWindowsIfNeeded(ts);
     return triggered;
+}
+
+int AnomalyEngine::discoveredDeviceCount() const {
+    int count = 0;
+    for (const DeviceNode &d : m_devices) {
+        if (d.isLocal)
+            ++count;
+    }
+    return count > 0 ? count : m_devices.size();
+}
+
+int AnomalyEngine::privacyAnomalyCount() const {
+    int count = 0;
+    for (const AnomalyRecord &rec : m_anomalies) {
+        if (!rec.dismissed && rec.category == QStringLiteral("privacy"))
+            ++count;
+    }
+    return count;
 }
 
 int AnomalyEngine::activeAnomalyCount() const {
@@ -807,10 +1139,11 @@ void AnomalyEngine::clearAiDiscoveredAnomalies() {
     m_nextAiNumber = 1;
 }
 
-QString AnomalyEngine::addAiDiscoveredAnomaly(const QString &severity, const QString &verdict,
-                                              const QString &title, const QString &reason,
-                                              const QString &recommendation, const QString &srcIp,
-                                              const QString &dstIp, const QString &protocol, int dstPort) {
+QString AnomalyEngine::addAiDiscoveredAnomaly(const QString &category, const QString &severity,
+                                              const QString &verdict, const QString &title,
+                                              const QString &reason, const QString &recommendation,
+                                              const QString &srcIp, const QString &dstIp,
+                                              const QString &protocol, int dstPort) {
     if (m_anomalies.size() >= MaxAnomalies || title.trimmed().isEmpty())
         return {};
 
@@ -818,6 +1151,7 @@ QString AnomalyEngine::addAiDiscoveredAnomaly(const QString &severity, const QSt
     rec.id = QStringLiteral("AI-%1").arg(m_nextAiNumber++, 3, 10, QChar('0'));
     rec.key = QStringLiteral("ai:") + rec.id;
     rec.type = QStringLiteral("ai_finding");
+    rec.category = (category == QStringLiteral("privacy")) ? QStringLiteral("privacy") : QStringLiteral("intrusion");
     rec.severity = severity;
     rec.title = title.trimmed();
     rec.detail = reason.trimmed();
@@ -838,10 +1172,24 @@ QString AnomalyEngine::addAiDiscoveredAnomaly(const QString &severity, const QSt
     return rec.id;
 }
 
+bool AnomalyEngine::applyAiDeviceGuess(const QString &ip, const QString &deviceType, const QString &category,
+                                       const QString &confidence, const QString &reasoning, const QString &dataRisk) {
+    auto it = m_devices.find(ip);
+    if (it == m_devices.end())
+        return false;
+    it->aiDeviceType = deviceType.trimmed();
+    it->aiCategory = category.trimmed();
+    it->aiConfidence = confidence.trimmed();
+    it->aiReasoning = reasoning.trimmed();
+    it->aiDataRisk = dataRisk.trimmed();
+    return true;
+}
+
 QVariantList AnomalyEngine::protocolBreakdown() const {
     static const QStringList order = {
-        QStringLiteral("TCP"), QStringLiteral("UDP"), QStringLiteral("DNS"),
-        QStringLiteral("ICMP"), QStringLiteral("ICMPv6"), QStringLiteral("ARP"), QStringLiteral("Other")
+        QStringLiteral("TCP"), QStringLiteral("UDP"), QStringLiteral("DNS"), QStringLiteral("mDNS"),
+        QStringLiteral("DHCP"), QStringLiteral("ICMP"), QStringLiteral("ICMPv6"), QStringLiteral("ARP"),
+        QStringLiteral("Other")
     };
     QVariantList result;
     for (const QString &name : order) {
@@ -903,6 +1251,49 @@ QVariantList AnomalyEngine::topDnsQueries(int limit) const {
     return out;
 }
 
+QVariantList AnomalyEngine::networkNodes(int maxExternal) const {
+    QList<DeviceNode> locals;
+    QList<DeviceNode> externals;
+    for (const DeviceNode &d : m_devices) {
+        if (d.isLocal)
+            locals.append(d);
+        else
+            externals.append(d);
+    }
+    std::sort(locals.begin(), locals.end(), [](const DeviceNode &a, const DeviceNode &b) {
+        if (a.isGateway != b.isGateway)
+            return a.isGateway;
+        return (a.bytesSent + a.bytesRecv) > (b.bytesSent + b.bytesRecv);
+    });
+    std::sort(externals.begin(), externals.end(), [](const DeviceNode &a, const DeviceNode &b) {
+        if ((a.intrusionCount + a.privacyCount) != (b.intrusionCount + b.privacyCount))
+            return (a.intrusionCount + a.privacyCount) > (b.intrusionCount + b.privacyCount);
+        return (a.bytesSent + a.bytesRecv) > (b.bytesSent + b.bytesRecv);
+    });
+
+    QVariantList out;
+    for (int i = 0; i < std::min<int>(16, locals.size()); ++i)
+        out.append(locals[i].toVariantMap());
+    for (int i = 0; i < std::min<int>(maxExternal, externals.size()); ++i)
+        out.append(externals[i].toVariantMap());
+    return out;
+}
+
+QVariantList AnomalyEngine::networkEdges(int limit) const {
+    QList<NetworkEdge> list = m_edges.values();
+    std::sort(list.begin(), list.end(), [](const NetworkEdge &a, const NetworkEdge &b) {
+        if (a.hasAnomaly != b.hasAnomaly)
+            return a.hasAnomaly;
+        if (a.hasTelemetry != b.hasTelemetry)
+            return a.hasTelemetry;
+        return a.bytes > b.bytes;
+    });
+    QVariantList out;
+    for (int i = 0; i < std::min<int>(limit, list.size()); ++i)
+        out.append(list[i].toVariantMap());
+    return out;
+}
+
 QJsonObject AnomalyEngine::buildSessionDigest(int plannedDurationSec) const {
     QJsonObject digest;
     digest.insert(QStringLiteral("interface"), m_interfaceName);
@@ -923,9 +1314,25 @@ QJsonObject AnomalyEngine::buildSessionDigest(int plannedDurationSec) const {
         protos.insert(it.key(), it.value());
     digest.insert(QStringLiteral("protocols"), protos);
 
-    // 1. Top hosts summary.
+    // 1. Discovered LAN devices with passive fingerprint clues for AI device-type guessing.
+    QList<DeviceNode> lanDevices;
+    for (const DeviceNode &d : m_devices) {
+        if (d.isLocal)
+            lanDevices.append(d);
+    }
+    std::sort(lanDevices.begin(), lanDevices.end(), [](const DeviceNode &a, const DeviceNode &b) {
+        if (a.isGateway != b.isGateway)
+            return a.isGateway;
+        return (a.bytesSent + a.bytesRecv) > (b.bytesSent + b.bytesRecv);
+    });
+    QJsonArray devicesArr;
+    for (int i = 0; i < std::min<int>(16, lanDevices.size()); ++i)
+        devicesArr.append(lanDevices[i].toJson());
+    digest.insert(QStringLiteral("lan_devices"), devicesArr);
+
+    // 2. Top hosts summary.
     QJsonArray talkers;
-    for (const QVariant &v : topTalkers(15)) {
+    for (const QVariant &v : topTalkers(12)) {
         const QVariantMap m = v.toMap();
         talkers.append(QJsonObject{
             {QStringLiteral("ip"), m.value(QStringLiteral("ip")).toString()},
@@ -937,18 +1344,16 @@ QJsonObject AnomalyEngine::buildSessionDigest(int plannedDurationSec) const {
     }
     digest.insert(QStringLiteral("top_hosts"), talkers);
 
-    // 2. Directional flow tables so the LLM can independently spot slow exfiltration,
-    // unusual outbound ports, slow probes, and unexpected conversations.
+    // 3. Directional flow tables.
     QList<FlowStats> allFlows = m_flows.values();
     std::sort(allFlows.begin(), allFlows.end(), [](const FlowStats &a, const FlowStats &b) {
         return (a.bytesOut + a.bytesIn) > (b.bytesOut + b.bytesIn);
     });
     QJsonArray topFlows;
-    for (int i = 0; i < std::min<int>(20, allFlows.size()); ++i)
+    for (int i = 0; i < std::min<int>(18, allFlows.size()); ++i)
         topFlows.append(flowToJson(allFlows[i]));
     digest.insert(QStringLiteral("top_flows"), topFlows);
 
-    // Flows with heavy outbound upload asymmetry (> 64 KB uploaded and > 2.5x download).
     QList<FlowStats> uploadFlows;
     for (const FlowStats &f : allFlows) {
         if (f.bytesOut >= 65536 && static_cast<double>(f.bytesOut) >= std::max<double>(f.bytesIn, 1.0) * 2.5)
@@ -962,7 +1367,6 @@ QJsonObject AnomalyEngine::buildSessionDigest(int plannedDurationSec) const {
         asymFlows.append(flowToJson(uploadFlows[i]));
     digest.insert(QStringLiteral("asymmetric_upload_flows"), asymFlows);
 
-    // Flows on non-standard ports (outside HTTP/HTTPS/DNS/NTP/mDNS/DHCP).
     QList<FlowStats> oddFlows;
     for (const FlowStats &f : allFlows) {
         if (f.dstPort > 0 && !isCommonDesktopPort(f.dstPort))
@@ -978,7 +1382,7 @@ QJsonObject AnomalyEngine::buildSessionDigest(int plannedDurationSec) const {
         unusualPortFlows.append(flowToJson(oddFlows[i]));
     digest.insert(QStringLiteral("unusual_port_flows"), unusualPortFlows);
 
-    // 3. Frequent DNS queries + rare/novel DNS domains (never buried by top-20 noise).
+    // 4. Frequent & rare/notable DNS domains.
     QList<DnsDomainStats> dnsList = m_dnsStats.values();
     std::sort(dnsList.begin(), dnsList.end(), [](const DnsDomainStats &a, const DnsDomainStats &b) {
         if (a.count != b.count)
@@ -987,7 +1391,7 @@ QJsonObject AnomalyEngine::buildSessionDigest(int plannedDurationSec) const {
     });
     QJsonArray topDns;
     QSet<QString> topDnsNames;
-    for (int i = 0; i < std::min<int>(20, dnsList.size()); ++i) {
+    for (int i = 0; i < std::min<int>(15, dnsList.size()); ++i) {
         topDnsNames.insert(dnsList[i].domain);
         topDns.append(QJsonObject{
             {QStringLiteral("domain"), dnsList[i].domain},
@@ -996,7 +1400,6 @@ QJsonObject AnomalyEngine::buildSessionDigest(int plannedDurationSec) const {
     }
     digest.insert(QStringLiteral("top_dns_queries"), topDns);
 
-    // Prioritize rare (count <= 3), high-entropy, or longer unique domains for LLM review.
     QList<DnsDomainStats> notableDns;
     for (const DnsDomainStats &ds : dnsList) {
         if (ds.count <= 3 || ds.maxLabelEntropy >= 3.2 || ds.domain.size() >= 32 || !topDnsNames.contains(ds.domain))
@@ -1010,7 +1413,7 @@ QJsonObject AnomalyEngine::buildSessionDigest(int plannedDurationSec) const {
         return a.domain < b.domain;
     });
     QJsonArray rareDns;
-    for (int i = 0; i < std::min<int>(35, notableDns.size()); ++i) {
+    for (int i = 0; i < std::min<int>(30, notableDns.size()); ++i) {
         const DnsDomainStats &ds = notableDns[i];
         rareDns.append(QJsonObject{
             {QStringLiteral("domain"), ds.domain},
@@ -1021,7 +1424,7 @@ QJsonObject AnomalyEngine::buildSessionDigest(int plannedDurationSec) const {
     }
     digest.insert(QStringLiteral("rare_or_notable_dns"), rareDns);
 
-    // 4. Activity timeline (1-minute buckets for short captures, grouped into 5-minute buckets for > 30m).
+    // 5. Activity timeline.
     QJsonArray timeline;
     const int groupSize = m_timeline.size() > 30 ? 5 : 1;
     for (size_t i = 0; i < m_timeline.size(); i += static_cast<size_t>(groupSize)) {
@@ -1052,7 +1455,7 @@ QJsonObject AnomalyEngine::buildSessionDigest(int plannedDurationSec) const {
     }
     digest.insert(QStringLiteral("timeline"), timeline);
 
-    // 5. ARP and ICMP summaries.
+    // 6. ARP and ICMP summaries.
     QJsonArray multiMacArp;
     for (auto it = m_arpMacHistory.constBegin(); it != m_arpMacHistory.constEnd(); ++it) {
         if (it.value().size() > 1) {
@@ -1072,7 +1475,7 @@ QJsonObject AnomalyEngine::buildSessionDigest(int plannedDurationSec) const {
         icmpSummary.insert(it.key(), it.value());
     digest.insert(QStringLiteral("icmp_summary"), icmpSummary);
 
-    // 6. Deterministic heuristic hints (capped to top 20 highest-severity items for fast LLM evaluation).
+    // 7. Deterministic hints (both intrusion & vendor privacy/telemetry).
     QList<const AnomalyRecord *> ruleHints;
     for (const AnomalyRecord &rec : m_anomalies) {
         if (!rec.dismissed && !rec.aiDetected)
