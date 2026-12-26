@@ -10,7 +10,7 @@
 namespace {
 
 constexpr int TagsTimeoutMs = 3000;
-// 9B models reviewing a full 2-hour digest can take a while on CPU or shared VRAM.
+// 9B models reviewing a full 2-hour telemetry digest can take a while on CPU or shared VRAM.
 constexpr int AnalysisTimeoutMs = 300000;
 
 QString normalizeVerdict(const QString &raw, const QStringList &allowed, const QString &fallback) {
@@ -39,15 +39,23 @@ QJsonObject buildResponseSchema() {
         QStringLiteral("id"), QStringLiteral("verdict"), QStringLiteral("reason"), QStringLiteral("recommendation")
     });
 
-    QJsonObject findingItem;
-    findingItem.insert(QStringLiteral("type"), QStringLiteral("object"));
-    findingItem.insert(QStringLiteral("properties"), QJsonObject{
+    QJsonObject discoveredItem;
+    discoveredItem.insert(QStringLiteral("type"), QStringLiteral("object"));
+    discoveredItem.insert(QStringLiteral("properties"), QJsonObject{
         {QStringLiteral("title"), prop(QStringLiteral("string"))},
         {QStringLiteral("severity"), prop(QStringLiteral("string"), {QStringLiteral("high"), QStringLiteral("medium"), QStringLiteral("low")})},
+        {QStringLiteral("verdict"), prop(QStringLiteral("string"), {QStringLiteral("suspicious"), QStringLiteral("malicious")})},
+        {QStringLiteral("src_ip"), prop(QStringLiteral("string"))},
+        {QStringLiteral("dst_ip"), prop(QStringLiteral("string"))},
+        {QStringLiteral("protocol"), prop(QStringLiteral("string"))},
+        {QStringLiteral("dst_port"), prop(QStringLiteral("integer"))},
         {QStringLiteral("reason"), prop(QStringLiteral("string"))},
+        {QStringLiteral("recommendation"), prop(QStringLiteral("string"))},
     });
-    findingItem.insert(QStringLiteral("required"), QJsonArray{
-        QStringLiteral("title"), QStringLiteral("severity"), QStringLiteral("reason")
+    discoveredItem.insert(QStringLiteral("required"), QJsonArray{
+        QStringLiteral("title"), QStringLiteral("severity"), QStringLiteral("verdict"),
+        QStringLiteral("src_ip"), QStringLiteral("dst_ip"), QStringLiteral("protocol"),
+        QStringLiteral("dst_port"), QStringLiteral("reason"), QStringLiteral("recommendation")
     });
 
     QJsonObject schema;
@@ -57,11 +65,11 @@ QJsonObject buildResponseSchema() {
         {QStringLiteral("confidence"), prop(QStringLiteral("string"), {QStringLiteral("low"), QStringLiteral("medium"), QStringLiteral("high")})},
         {QStringLiteral("summary"), prop(QStringLiteral("string"))},
         {QStringLiteral("anomaly_reviews"), QJsonObject{{QStringLiteral("type"), QStringLiteral("array")}, {QStringLiteral("items"), reviewItem}}},
-        {QStringLiteral("additional_findings"), QJsonObject{{QStringLiteral("type"), QStringLiteral("array")}, {QStringLiteral("items"), findingItem}}},
+        {QStringLiteral("discovered_anomalies"), QJsonObject{{QStringLiteral("type"), QStringLiteral("array")}, {QStringLiteral("items"), discoveredItem}}},
     });
     schema.insert(QStringLiteral("required"), QJsonArray{
         QStringLiteral("overall_verdict"), QStringLiteral("confidence"), QStringLiteral("summary"),
-        QStringLiteral("anomaly_reviews"), QStringLiteral("additional_findings")
+        QStringLiteral("anomaly_reviews"), QStringLiteral("discovered_anomalies")
     });
     return schema;
 }
@@ -157,16 +165,22 @@ void OllamaClient::analyzeSession(const QString &model, const QJsonObject &sessi
     cancel();
 
     const QString systemPrompt = QStringLiteral(
-        "You are a local network security analyst running offline on the user's machine. "
-        "Review the recorded packet capture digest and rule-flagged anomalies. "
-        "Distinguish normal desktop/LAN activity (such as browser QUIC, CDN bursts, mDNS, OS updates, NTP) "
-        "from genuine abnormalities (port scanning, SYN floods, ARP spoofing, DNS tunneling, beaconing, "
-        "lateral movement, suspicious ports, or unexpected spikes). "
-        "For every flagged anomaly ID in flagged_anomalies, include an entry in anomaly_reviews with a concise, "
-        "concrete explanation and actionable next step. If you spot subtle patterns in top_hosts or top_dns_queries "
-        "not covered by flagged_anomalies, list them in additional_findings. Respond ONLY with valid JSON matching the schema.");
+        "You are a local network security analyst running completely offline on the user's machine. "
+        "Your primary job is to independently identify ANY abnormal, suspicious, or unexpected network behavior "
+        "in the recorded session telemetry — do NOT merely rely on the rule-based hints in flagged_anomalies. "
+        "Carefully examine: "
+        "(1) top_flows, asymmetric_upload_flows (slow/steady data exfiltration where bytes_out >> bytes_in), "
+        "and unusual_port_flows (non-standard outbound/inbound ports, slow scans, unexpected services); "
+        "(2) rare_or_notable_dns and top_dns_queries (DGA/random domains, dynamic DNS, strange TLDs, tunneling, odd lookups); "
+        "(3) timeline buckets (sudden bursts of new connections, unique hosts, resets, or off-hours spikes); "
+        "(4) arp_summary, icmp_summary, and top_hosts. "
+        "Report every new abnormality you discover yourself in discovered_anomalies (with concrete src_ip, dst_ip, protocol, "
+        "dst_port, reason, and recommendation). Do not duplicate items already in flagged_anomalies. "
+        "Separately, evaluate every ID in flagged_anomalies inside anomaly_reviews, marking benign desktop traffic "
+        "(browser QUIC, CDN updates, mDNS, NTP) as benign and real threats as suspicious or malicious. "
+        "Respond ONLY with valid JSON matching the schema.");
 
-    const QString userPrompt = QStringLiteral("Recorded network capture digest:\n")
+    const QString userPrompt = QStringLiteral("Recorded network telemetry digest:\n")
         + QString::fromUtf8(QJsonDocument(sessionDigest).toJson(QJsonDocument::Compact));
 
     QJsonObject payload;
@@ -174,7 +188,11 @@ void OllamaClient::analyzeSession(const QString &model, const QJsonObject &sessi
     payload.insert(QStringLiteral("stream"), false);
     payload.insert(QStringLiteral("think"), false);
     payload.insert(QStringLiteral("format"), buildResponseSchema());
-    payload.insert(QStringLiteral("options"), QJsonObject{{QStringLiteral("temperature"), 0.2}});
+    // Request a 32K context window so Ollama never silently truncates a 2-hour flow/DNS digest.
+    payload.insert(QStringLiteral("options"), QJsonObject{
+        {QStringLiteral("temperature"), 0.2},
+        {QStringLiteral("num_ctx"), 32768},
+    });
     payload.insert(QStringLiteral("messages"), QJsonArray{
         QJsonObject{{QStringLiteral("role"), QStringLiteral("system")}, {QStringLiteral("content"), systemPrompt}},
         QJsonObject{{QStringLiteral("role"), QStringLiteral("user")}, {QStringLiteral("content"), userPrompt}},
@@ -238,7 +256,6 @@ bool OllamaClient::parseReviewJson(const QString &content, const QString &model,
         return false;
 
     QString cleaned = content.trimmed();
-    // Strip optional reasoning blocks or fenced markdown wrappers if a model emits them.
     static const QRegularExpression thinkRe(QStringLiteral("<think>[\\s\\S]*?</think>"));
     cleaned.remove(thinkRe);
     cleaned = cleaned.trimmed();
@@ -286,17 +303,30 @@ bool OllamaClient::parseReviewJson(const QString &content, const QString &model,
             r.anomalyReviews.append(av);
     }
 
-    for (const QJsonValue &v : obj.value(QStringLiteral("additional_findings")).toArray()) {
+    const QJsonArray discoveredArr = obj.contains(QStringLiteral("discovered_anomalies"))
+        ? obj.value(QStringLiteral("discovered_anomalies")).toArray()
+        : obj.value(QStringLiteral("additional_findings")).toArray();
+
+    for (const QJsonValue &v : discoveredArr) {
         const QJsonObject item = v.toObject();
-        OllamaAdditionalFinding af;
-        af.title = item.value(QStringLiteral("title")).toString().trimmed();
-        af.severity = normalizeVerdict(
+        OllamaDiscoveredAnomaly da;
+        da.title = item.value(QStringLiteral("title")).toString().trimmed();
+        da.severity = normalizeVerdict(
             item.value(QStringLiteral("severity")).toString(),
             {QStringLiteral("high"), QStringLiteral("medium"), QStringLiteral("low")},
-            QStringLiteral("low"));
-        af.reason = item.value(QStringLiteral("reason")).toString().trimmed();
-        if (!af.title.isEmpty())
-            r.additionalFindings.append(af);
+            QStringLiteral("medium"));
+        da.verdict = normalizeVerdict(
+            item.value(QStringLiteral("verdict")).toString(),
+            {QStringLiteral("suspicious"), QStringLiteral("malicious")},
+            QStringLiteral("suspicious"));
+        da.srcIp = item.value(QStringLiteral("src_ip")).toString().trimmed();
+        da.dstIp = item.value(QStringLiteral("dst_ip")).toString().trimmed();
+        da.protocol = item.value(QStringLiteral("protocol")).toString().trimmed();
+        da.dstPort = item.value(QStringLiteral("dst_port")).toInt();
+        da.reason = item.value(QStringLiteral("reason")).toString().trimmed();
+        da.recommendation = item.value(QStringLiteral("recommendation")).toString().trimmed();
+        if (!da.title.isEmpty())
+            r.discoveredAnomalies.append(da);
     }
 
     *out = r;

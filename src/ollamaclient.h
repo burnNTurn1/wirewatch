@@ -17,10 +17,16 @@ struct OllamaAnomalyVerdict {
     QString recommendation;
 };
 
-struct OllamaAdditionalFinding {
+struct OllamaDiscoveredAnomaly {
     QString title;
-    QString severity; // high, medium, low
+    QString severity;       // high, medium, low
+    QString verdict;        // suspicious, malicious
+    QString srcIp;
+    QString dstIp;
+    QString protocol;
+    int dstPort = 0;
     QString reason;
+    QString recommendation;
 };
 
 struct OllamaReview {
@@ -29,7 +35,7 @@ struct OllamaReview {
     QString confidence;     // low, medium, high
     QString summary;
     QList<OllamaAnomalyVerdict> anomalyReviews;
-    QList<OllamaAdditionalFinding> additionalFindings;
+    QList<OllamaDiscoveredAnomaly> discoveredAnomalies;
 };
 
 // Strictly local-only Ollama HTTP client. Refuses any non-loopback endpoint

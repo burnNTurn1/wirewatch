@@ -1,5 +1,6 @@
 #include "anomalyengine.h"
 
+#include <QDateTime>
 #include <QJsonArray>
 
 #include <algorithm>
@@ -29,8 +30,10 @@ constexpr double SpikeMultiplier = 4.0;
 
 constexpr int MaxAnomalies = 500;
 constexpr int MaxTrackedHosts = 2048;
-constexpr int MaxTrackedDomains = 2048;
+constexpr int MaxTrackedFlows = 4096;
+constexpr int MaxTrackedDomains = 4096;
 constexpr int MaxWindowKeys = 2048;
+constexpr size_t MaxTimelineMinutes = 240; // Up to 4 hours at 1-minute resolution
 
 bool isSuspiciousPort(quint16 port, QString *serviceName) {
     switch (port) {
@@ -67,12 +70,49 @@ bool isSuspiciousPort(quint16 port, QString *serviceName) {
     }
 }
 
+bool isCommonDesktopPort(quint16 port) {
+    switch (port) {
+    case 53:
+    case 67:
+    case 68:
+    case 80:
+    case 123:
+    case 443:
+    case 5353:
+        return true;
+    default:
+        return false;
+    }
+}
+
 bool isMulticastOrBroadcast(const QString &ip) {
     return ip.isEmpty()
         || ip == QStringLiteral("255.255.255.255")
         || ip.startsWith(QStringLiteral("224."))
         || ip.startsWith(QStringLiteral("239."))
         || ip.startsWith(QStringLiteral("ff0"));
+}
+
+QJsonObject flowToJson(const FlowStats &f) {
+    const qint64 totalBytes = f.bytesOut + f.bytesIn;
+    const double uploadRatio = totalBytes > 0
+        ? static_cast<double>(f.bytesOut) / static_cast<double>(totalBytes) : 0.0;
+    const qint64 durationSec = f.lastSeenMs >= f.firstSeenMs
+        ? (f.lastSeenMs - f.firstSeenMs) / 1000 : 0;
+    QJsonObject o;
+    o.insert(QStringLiteral("src_ip"), f.srcIp);
+    o.insert(QStringLiteral("dst_ip"), f.dstIp);
+    o.insert(QStringLiteral("protocol"), f.protocol);
+    o.insert(QStringLiteral("dst_port"), f.dstPort);
+    o.insert(QStringLiteral("bytes_out"), f.bytesOut);
+    o.insert(QStringLiteral("bytes_in"), f.bytesIn);
+    o.insert(QStringLiteral("upload_ratio"), std::round(uploadRatio * 100.0) / 100.0);
+    o.insert(QStringLiteral("packets"), f.packetsOut + f.packetsIn);
+    o.insert(QStringLiteral("connections"), f.synCount);
+    if (f.rstCount > 0)
+        o.insert(QStringLiteral("resets"), f.rstCount);
+    o.insert(QStringLiteral("duration_sec"), durationSec);
+    return o;
 }
 
 } // namespace
@@ -95,6 +135,7 @@ QVariantMap AnomalyRecord::toVariantMap() const {
         {QStringLiteral("aiVerdict"), aiVerdict},
         {QStringLiteral("aiReason"), aiReason},
         {QStringLiteral("aiRecommendation"), aiRecommendation},
+        {QStringLiteral("aiDetected"), aiDetected},
         {QStringLiteral("dismissed"), dismissed},
     };
 }
@@ -113,6 +154,7 @@ QJsonObject AnomalyRecord::toJson() const {
     obj.insert(QStringLiteral("first_seen_ms"), firstSeenMs);
     obj.insert(QStringLiteral("last_seen_ms"), lastSeenMs);
     obj.insert(QStringLiteral("hit_count"), hitCount);
+    obj.insert(QStringLiteral("ai_detected"), aiDetected);
     obj.insert(QStringLiteral("evidence"), QJsonArray::fromStringList(evidence));
     if (!aiVerdict.isEmpty()) {
         obj.insert(QStringLiteral("ai_verdict"), aiVerdict);
@@ -153,7 +195,10 @@ void AnomalyEngine::reset(const QString &interfaceName, qint64 startMs) {
     m_baselinePacketsPerSec = 0.0;
     m_protocolCounts.clear();
     m_hosts.clear();
-    m_dnsCounts.clear();
+    m_flows.clear();
+    m_dnsStats.clear();
+    m_icmpTypeCounts.clear();
+    m_timeline.clear();
     m_portScanWindow.clear();
     m_synWindow.clear();
     m_ackWindow.clear();
@@ -162,10 +207,97 @@ void AnomalyEngine::reset(const QString &interfaceName, qint64 startMs) {
     m_beaconWindow.clear();
     m_rstWindow.clear();
     m_arpTable.clear();
+    m_arpMacHistory.clear();
     m_anomalies.clear();
     m_anomalyIndexByKey.clear();
     m_nextAnomalyNumber = 1;
+    m_nextAiNumber = 1;
     m_lastPruneMs = startMs;
+}
+
+void AnomalyEngine::recordFlow(const PacketSummary &pkt, const QString &proto, bool isSynOnly, bool isRst) {
+    if (pkt.srcIp.isEmpty() || pkt.dstIp.isEmpty() || isMulticastOrBroadcast(pkt.dstIp))
+        return;
+    if (proto != QStringLiteral("TCP") && proto != QStringLiteral("UDP") && proto != QStringLiteral("DNS"))
+        return;
+
+    // Pair bidirectional traffic under the service-side port (smaller port or SYN destination)
+    // so bytes_out vs bytes_in accurately reflects upload/download asymmetry.
+    QString clientIp = pkt.srcIp;
+    QString serverIp = pkt.dstIp;
+    quint16 servicePort = pkt.dstPort;
+    bool outbound = true;
+
+    const QString forwardKey = pkt.srcIp + QChar('>') + pkt.dstIp + QChar(':') + QString::number(pkt.dstPort) + QChar('/') + proto;
+    const QString reverseKey = pkt.dstIp + QChar('>') + pkt.srcIp + QChar(':') + QString::number(pkt.srcPort) + QChar('/') + proto;
+
+    QString key;
+    if (m_flows.contains(forwardKey)) {
+        key = forwardKey;
+        outbound = true;
+    } else if (m_flows.contains(reverseKey)) {
+        key = reverseKey;
+        outbound = false;
+    } else {
+        if (!isSynOnly && pkt.srcPort > 0 && pkt.srcPort < pkt.dstPort && pkt.dstPort >= 1024) {
+            clientIp = pkt.dstIp;
+            serverIp = pkt.srcIp;
+            servicePort = pkt.srcPort;
+            key = reverseKey;
+            outbound = false;
+        } else {
+            key = forwardKey;
+            outbound = true;
+        }
+        if (m_flows.size() >= MaxTrackedFlows)
+            return;
+        FlowStats fresh;
+        fresh.srcIp = clientIp;
+        fresh.dstIp = serverIp;
+        fresh.protocol = proto;
+        fresh.dstPort = servicePort;
+        fresh.firstSeenMs = pkt.timestampMs;
+        fresh.lastSeenMs = pkt.timestampMs;
+        m_flows.insert(key, fresh);
+    }
+
+    FlowStats &flow = m_flows[key];
+    flow.lastSeenMs = std::max(flow.lastSeenMs, pkt.timestampMs);
+    if (outbound) {
+        flow.bytesOut += pkt.wireLength;
+        flow.packetsOut += 1;
+    } else {
+        flow.bytesIn += pkt.wireLength;
+        flow.packetsIn += 1;
+    }
+    if (isSynOnly)
+        flow.synCount += 1;
+    if (isRst)
+        flow.rstCount += 1;
+}
+
+void AnomalyEngine::recordTimeline(const PacketSummary &pkt, const QString &proto, bool isSynOnly, bool isRst) {
+    const qint64 minute = pkt.timestampMs / 60000;
+    if (m_timeline.empty() || m_timeline.back().minuteEpoch < minute) {
+        TimelineBucket b;
+        b.minuteEpoch = minute;
+        m_timeline.push_back(b);
+        if (m_timeline.size() > MaxTimelineMinutes)
+            m_timeline.pop_front();
+    }
+    TimelineBucket &cur = m_timeline.back();
+    cur.packets += 1;
+    cur.bytes += pkt.wireLength;
+    if (isSynOnly)
+        cur.newConnections += 1;
+    if (proto == QStringLiteral("DNS") && pkt.isDnsQuery)
+        cur.dnsQueries += 1;
+    if (isRst)
+        cur.resets += 1;
+    if (!pkt.srcIp.isEmpty() && cur.uniqueHosts.size() < 512)
+        cur.uniqueHosts.insert(pkt.srcIp);
+    if (!pkt.dstIp.isEmpty() && cur.uniqueHosts.size() < 512)
+        cur.uniqueHosts.insert(pkt.dstIp);
 }
 
 bool AnomalyEngine::recordAnomaly(const QString &key, const QString &type, const QString &severity,
@@ -325,13 +457,18 @@ bool AnomalyEngine::ingest(const PacketSummary &pkt) {
     const QString proto = pkt.protocol.isEmpty() ? QStringLiteral("Other") : pkt.protocol;
     m_protocolCounts[proto] = m_protocolCounts.value(proto) + 1;
 
+    const bool isTcp = (proto == QStringLiteral("TCP"));
+    const bool isSynOnly = isTcp && ((pkt.tcpFlags & PacketSummary::TcpSyn) != 0)
+        && ((pkt.tcpFlags & PacketSummary::TcpAck) == 0);
+    const bool isAck = isTcp && ((pkt.tcpFlags & PacketSummary::TcpAck) != 0);
+    const bool isRst = isTcp && ((pkt.tcpFlags & PacketSummary::TcpRst) != 0);
+
     // Track per-second throughput buckets for live stats and spike detection.
     const qint64 sec = ts / 1000;
     if (m_activeBucket.second == 0) {
         m_activeBucket.second = sec;
     } else if (sec > m_activeBucket.second) {
         flushSecondBucket(m_activeBucket);
-        // Fill brief idle gaps (up to 5s) with zero buckets so baseline stays accurate.
         const qint64 gap = std::min<qint64>(sec - m_activeBucket.second - 1, 5);
         for (qint64 i = 1; i <= gap; ++i)
             flushSecondBucket(RateBucket{m_activeBucket.second + i, 0, 0});
@@ -341,6 +478,14 @@ bool AnomalyEngine::ingest(const PacketSummary &pkt) {
     m_activeBucket.bytes += pkt.wireLength;
     m_currentBytesPerSec = std::max(m_currentBytesPerSec, static_cast<double>(m_activeBucket.bytes));
     m_currentPacketsPerSec = std::max(m_currentPacketsPerSec, static_cast<double>(m_activeBucket.packets));
+
+    recordFlow(pkt, proto, isSynOnly, isRst);
+    recordTimeline(pkt, proto, isSynOnly, isRst);
+
+    if (proto == QStringLiteral("ICMP") || proto == QStringLiteral("ICMPv6")) {
+        const QString icmpKey = QStringLiteral("%1 type=%2 code=%3").arg(proto).arg(pkt.icmpType).arg(pkt.icmpCode);
+        m_icmpTypeCounts[icmpKey] = m_icmpTypeCounts.value(icmpKey) + 1;
+    }
 
     auto recordHost = [&](const QString &ip, quint16 port) {
         if (ip.isEmpty() || isMulticastOrBroadcast(ip))
@@ -360,15 +505,13 @@ bool AnomalyEngine::ingest(const PacketSummary &pkt) {
     recordHost(pkt.dstIp, pkt.dstPort);
 
     bool triggered = false;
-    const bool isTcp = (proto == QStringLiteral("TCP"));
-    const bool isSynOnly = isTcp && ((pkt.tcpFlags & PacketSummary::TcpSyn) != 0)
-        && ((pkt.tcpFlags & PacketSummary::TcpAck) == 0);
-    const bool isAck = isTcp && ((pkt.tcpFlags & PacketSummary::TcpAck) != 0);
-    const bool isRst = isTcp && ((pkt.tcpFlags & PacketSummary::TcpRst) != 0);
 
     // 1. ARP spoofing / MAC-IP conflict.
     if (proto == QStringLiteral("ARP") && !pkt.arpSenderIp.isEmpty() && !pkt.arpSenderMac.isEmpty()
         && pkt.arpSenderIp != QStringLiteral("0.0.0.0")) {
+        if (m_arpMacHistory.size() < 512 || m_arpMacHistory.contains(pkt.arpSenderIp))
+            m_arpMacHistory[pkt.arpSenderIp].insert(pkt.arpSenderMac);
+
         const auto it = m_arpTable.constFind(pkt.arpSenderIp);
         if (it != m_arpTable.constEnd() && it.value() != pkt.arpSenderMac) {
             const QString oldMac = it.value();
@@ -437,11 +580,8 @@ bool AnomalyEngine::ingest(const PacketSummary &pkt) {
             acks.pop_front();
     }
 
-    // 4. DNS anomalies: long/high-entropy domains (tunneling) and DNS query bursts.
+    // 4. DNS telemetry & anomalies (long/high-entropy domains and bursts).
     if (proto == QStringLiteral("DNS") && pkt.isDnsQuery && !pkt.dnsQuery.isEmpty()) {
-        if (m_dnsCounts.contains(pkt.dnsQuery) || m_dnsCounts.size() < MaxTrackedDomains)
-            m_dnsCounts[pkt.dnsQuery] = m_dnsCounts.value(pkt.dnsQuery) + 1;
-
         const QStringList labels = pkt.dnsQuery.split(QChar('.'), Qt::SkipEmptyParts);
         QString longestLabel;
         for (const QString &lbl : labels) {
@@ -449,6 +589,21 @@ bool AnomalyEngine::ingest(const PacketSummary &pkt) {
                 longestLabel = lbl;
         }
         const double entropy = shannonEntropy(longestLabel);
+
+        if (m_dnsStats.contains(pkt.dnsQuery) || m_dnsStats.size() < MaxTrackedDomains) {
+            DnsDomainStats &ds = m_dnsStats[pkt.dnsQuery];
+            if (ds.count == 0) {
+                ds.domain = pkt.dnsQuery;
+                ds.firstSeenMs = ts;
+                ds.maxLabelLen = longestLabel.size();
+                ds.maxLabelEntropy = entropy;
+            }
+            ds.count += 1;
+            ds.lastSeenMs = ts;
+            if (!pkt.srcIp.isEmpty() && ds.queriers.size() < 8)
+                ds.queriers.insert(pkt.srcIp);
+        }
+
         if (pkt.dnsQuery.size() > 75 || (longestLabel.size() >= 36 && entropy >= 3.6)) {
             const QString severity = (pkt.dnsQuery.size() > 110 || entropy >= 4.2)
                 ? QStringLiteral("high") : QStringLiteral("medium");
@@ -596,6 +751,15 @@ int AnomalyEngine::activeAnomalyCount() const {
     return count;
 }
 
+int AnomalyEngine::aiDiscoveredCount() const {
+    int count = 0;
+    for (const AnomalyRecord &rec : m_anomalies) {
+        if (!rec.dismissed && rec.aiDetected)
+            ++count;
+    }
+    return count;
+}
+
 int AnomalyEngine::countBySeverity(const QString &severity) const {
     int count = 0;
     for (const AnomalyRecord &rec : m_anomalies) {
@@ -628,6 +792,50 @@ bool AnomalyEngine::applyAiReview(const QString &id, const QString &verdict, con
         }
     }
     return false;
+}
+
+void AnomalyEngine::clearAiDiscoveredAnomalies() {
+    QList<AnomalyRecord> kept;
+    m_anomalyIndexByKey.clear();
+    for (const AnomalyRecord &rec : m_anomalies) {
+        if (rec.aiDetected)
+            continue;
+        m_anomalyIndexByKey.insert(rec.key, kept.size());
+        kept.append(rec);
+    }
+    m_anomalies = kept;
+    m_nextAiNumber = 1;
+}
+
+QString AnomalyEngine::addAiDiscoveredAnomaly(const QString &severity, const QString &verdict,
+                                              const QString &title, const QString &reason,
+                                              const QString &recommendation, const QString &srcIp,
+                                              const QString &dstIp, const QString &protocol, int dstPort) {
+    if (m_anomalies.size() >= MaxAnomalies || title.trimmed().isEmpty())
+        return {};
+
+    AnomalyRecord rec;
+    rec.id = QStringLiteral("AI-%1").arg(m_nextAiNumber++, 3, 10, QChar('0'));
+    rec.key = QStringLiteral("ai:") + rec.id;
+    rec.type = QStringLiteral("ai_finding");
+    rec.severity = severity;
+    rec.title = title.trimmed();
+    rec.detail = reason.trimmed();
+    rec.srcIp = srcIp.trimmed();
+    rec.dstIp = dstIp.trimmed();
+    rec.protocol = protocol.trimmed();
+    rec.dstPort = dstPort;
+    rec.firstSeenMs = m_startMs > 0 ? m_startMs : m_lastPacketMs;
+    rec.lastSeenMs = m_lastPacketMs;
+    rec.hitCount = 1;
+    rec.aiVerdict = verdict.isEmpty() ? QStringLiteral("suspicious") : verdict;
+    rec.aiReason = reason.trimmed();
+    rec.aiRecommendation = recommendation.trimmed();
+    rec.aiDetected = true;
+
+    m_anomalyIndexByKey.insert(rec.key, m_anomalies.size());
+    m_anomalies.append(rec);
+    return rec.id;
 }
 
 QVariantList AnomalyEngine::protocolBreakdown() const {
@@ -678,19 +886,18 @@ QVariantList AnomalyEngine::topTalkers(int limit) const {
 }
 
 QVariantList AnomalyEngine::topDnsQueries(int limit) const {
-    QList<QPair<QString, qint64>> list;
-    list.reserve(m_dnsCounts.size());
-    for (auto it = m_dnsCounts.constBegin(); it != m_dnsCounts.constEnd(); ++it)
-        list.append({it.key(), it.value()});
-    std::sort(list.begin(), list.end(), [](const auto &a, const auto &b) {
-        return a.second > b.second;
+    QList<DnsDomainStats> list = m_dnsStats.values();
+    std::sort(list.begin(), list.end(), [](const DnsDomainStats &a, const DnsDomainStats &b) {
+        if (a.count != b.count)
+            return a.count > b.count;
+        return a.domain < b.domain;
     });
     QVariantList out;
     const int n = std::min<int>(limit, list.size());
     for (int i = 0; i < n; ++i) {
         out.append(QVariantMap{
-            {QStringLiteral("domain"), list[i].first},
-            {QStringLiteral("count"), list[i].second},
+            {QStringLiteral("domain"), list[i].domain},
+            {QStringLiteral("count"), list[i].count},
         });
     }
     return out;
@@ -708,38 +915,167 @@ QJsonObject AnomalyEngine::buildSessionDigest(int plannedDurationSec) const {
     digest.insert(QStringLiteral("peak_bytes_per_sec"), m_peakBytesPerSec);
     digest.insert(QStringLiteral("peak_packets_per_sec"), m_peakPacketsPerSec);
     digest.insert(QStringLiteral("baseline_bytes_per_sec"), m_baselineBytesPerSec);
+    digest.insert(QStringLiteral("unique_flows_tracked"), m_flows.size());
+    digest.insert(QStringLiteral("unique_dns_domains"), m_dnsStats.size());
 
     QJsonObject protos;
     for (auto it = m_protocolCounts.constBegin(); it != m_protocolCounts.constEnd(); ++it)
         protos.insert(it.key(), it.value());
     digest.insert(QStringLiteral("protocols"), protos);
 
+    // 1. Top hosts summary.
     QJsonArray talkers;
     for (const QVariant &v : topTalkers(15)) {
         const QVariantMap m = v.toMap();
-        QJsonObject o;
-        o.insert(QStringLiteral("ip"), m.value(QStringLiteral("ip")).toString());
-        o.insert(QStringLiteral("packets"), m.value(QStringLiteral("packets")).toLongLong());
-        o.insert(QStringLiteral("bytes"), m.value(QStringLiteral("bytes")).toLongLong());
-        o.insert(QStringLiteral("ports"), m.value(QStringLiteral("ports")).toString());
-        o.insert(QStringLiteral("protocols"), m.value(QStringLiteral("protocols")).toString());
-        talkers.append(o);
+        talkers.append(QJsonObject{
+            {QStringLiteral("ip"), m.value(QStringLiteral("ip")).toString()},
+            {QStringLiteral("packets"), m.value(QStringLiteral("packets")).toLongLong()},
+            {QStringLiteral("bytes"), m.value(QStringLiteral("bytes")).toLongLong()},
+            {QStringLiteral("ports"), m.value(QStringLiteral("ports")).toString()},
+            {QStringLiteral("protocols"), m.value(QStringLiteral("protocols")).toString()},
+        });
     }
     digest.insert(QStringLiteral("top_hosts"), talkers);
 
-    QJsonArray dns;
-    for (const QVariant &v : topDnsQueries(20)) {
-        const QVariantMap m = v.toMap();
-        QJsonObject o;
-        o.insert(QStringLiteral("domain"), m.value(QStringLiteral("domain")).toString());
-        o.insert(QStringLiteral("count"), m.value(QStringLiteral("count")).toLongLong());
-        dns.append(o);
-    }
-    digest.insert(QStringLiteral("top_dns_queries"), dns);
+    // 2. Directional flow tables so the LLM can independently spot slow exfiltration,
+    // unusual outbound ports, slow probes, and unexpected conversations.
+    QList<FlowStats> allFlows = m_flows.values();
+    std::sort(allFlows.begin(), allFlows.end(), [](const FlowStats &a, const FlowStats &b) {
+        return (a.bytesOut + a.bytesIn) > (b.bytesOut + b.bytesIn);
+    });
+    QJsonArray topFlows;
+    for (int i = 0; i < std::min<int>(30, allFlows.size()); ++i)
+        topFlows.append(flowToJson(allFlows[i]));
+    digest.insert(QStringLiteral("top_flows"), topFlows);
 
+    // Flows with heavy outbound upload asymmetry (> 64 KB uploaded and > 2.5x download).
+    QList<FlowStats> uploadFlows;
+    for (const FlowStats &f : allFlows) {
+        if (f.bytesOut >= 65536 && static_cast<double>(f.bytesOut) >= std::max<double>(f.bytesIn, 1.0) * 2.5)
+            uploadFlows.append(f);
+    }
+    std::sort(uploadFlows.begin(), uploadFlows.end(), [](const FlowStats &a, const FlowStats &b) {
+        return a.bytesOut > b.bytesOut;
+    });
+    QJsonArray asymFlows;
+    for (int i = 0; i < std::min<int>(15, uploadFlows.size()); ++i)
+        asymFlows.append(flowToJson(uploadFlows[i]));
+    digest.insert(QStringLiteral("asymmetric_upload_flows"), asymFlows);
+
+    // Flows on non-standard ports (outside HTTP/HTTPS/DNS/NTP/mDNS/DHCP).
+    QList<FlowStats> oddFlows;
+    for (const FlowStats &f : allFlows) {
+        if (f.dstPort > 0 && !isCommonDesktopPort(f.dstPort))
+            oddFlows.append(f);
+    }
+    std::sort(oddFlows.begin(), oddFlows.end(), [](const FlowStats &a, const FlowStats &b) {
+        if (a.synCount != b.synCount)
+            return a.synCount > b.synCount;
+        return (a.bytesOut + a.bytesIn) > (b.bytesOut + b.bytesIn);
+    });
+    QJsonArray unusualPortFlows;
+    for (int i = 0; i < std::min<int>(25, oddFlows.size()); ++i)
+        unusualPortFlows.append(flowToJson(oddFlows[i]));
+    digest.insert(QStringLiteral("unusual_port_flows"), unusualPortFlows);
+
+    // 3. Frequent DNS queries + rare/novel DNS domains (never buried by top-20 noise).
+    QList<DnsDomainStats> dnsList = m_dnsStats.values();
+    std::sort(dnsList.begin(), dnsList.end(), [](const DnsDomainStats &a, const DnsDomainStats &b) {
+        if (a.count != b.count)
+            return a.count > b.count;
+        return a.domain < b.domain;
+    });
+    QJsonArray topDns;
+    QSet<QString> topDnsNames;
+    for (int i = 0; i < std::min<int>(20, dnsList.size()); ++i) {
+        topDnsNames.insert(dnsList[i].domain);
+        topDns.append(QJsonObject{
+            {QStringLiteral("domain"), dnsList[i].domain},
+            {QStringLiteral("count"), dnsList[i].count},
+        });
+    }
+    digest.insert(QStringLiteral("top_dns_queries"), topDns);
+
+    // Prioritize rare (count <= 3), high-entropy, or longer unique domains for LLM review.
+    QList<DnsDomainStats> notableDns;
+    for (const DnsDomainStats &ds : dnsList) {
+        if (ds.count <= 3 || ds.maxLabelEntropy >= 3.2 || ds.domain.size() >= 32 || !topDnsNames.contains(ds.domain))
+            notableDns.append(ds);
+    }
+    std::sort(notableDns.begin(), notableDns.end(), [](const DnsDomainStats &a, const DnsDomainStats &b) {
+        const double scoreA = a.maxLabelEntropy * 2.0 + (a.count <= 2 ? 2.0 : 0.0) + (a.domain.size() > 35 ? 2.0 : 0.0);
+        const double scoreB = b.maxLabelEntropy * 2.0 + (b.count <= 2 ? 2.0 : 0.0) + (b.domain.size() > 35 ? 2.0 : 0.0);
+        if (std::abs(scoreA - scoreB) > 0.01)
+            return scoreA > scoreB;
+        return a.domain < b.domain;
+    });
+    QJsonArray rareDns;
+    for (int i = 0; i < std::min<int>(60, notableDns.size()); ++i) {
+        const DnsDomainStats &ds = notableDns[i];
+        rareDns.append(QJsonObject{
+            {QStringLiteral("domain"), ds.domain},
+            {QStringLiteral("count"), ds.count},
+            {QStringLiteral("label_entropy"), std::round(ds.maxLabelEntropy * 100.0) / 100.0},
+            {QStringLiteral("queriers"), QJsonArray::fromStringList(ds.queriers.values())},
+        });
+    }
+    digest.insert(QStringLiteral("rare_or_notable_dns"), rareDns);
+
+    // 4. Activity timeline (1-minute buckets for short captures, grouped into 5-minute buckets for > 30m).
+    QJsonArray timeline;
+    const int groupSize = m_timeline.size() > 30 ? 5 : 1;
+    for (size_t i = 0; i < m_timeline.size(); i += static_cast<size_t>(groupSize)) {
+        qint64 packets = 0, bytes = 0;
+        int conns = 0, dns = 0, rsts = 0;
+        QSet<QString> hosts;
+        const qint64 startMin = m_timeline[i].minuteEpoch;
+        for (size_t j = i; j < std::min(m_timeline.size(), i + static_cast<size_t>(groupSize)); ++j) {
+            packets += m_timeline[j].packets;
+            bytes += m_timeline[j].bytes;
+            conns += m_timeline[j].newConnections;
+            dns += m_timeline[j].dnsQueries;
+            rsts += m_timeline[j].resets;
+            for (const QString &h : m_timeline[j].uniqueHosts)
+                hosts.insert(h);
+        }
+        const QString timeLabel = QDateTime::fromMSecsSinceEpoch(startMin * 60000).toString(QStringLiteral("HH:mm"));
+        timeline.append(QJsonObject{
+            {QStringLiteral("time"), timeLabel},
+            {QStringLiteral("window_minutes"), groupSize},
+            {QStringLiteral("packets"), packets},
+            {QStringLiteral("bytes"), bytes},
+            {QStringLiteral("new_connections"), conns},
+            {QStringLiteral("dns_queries"), dns},
+            {QStringLiteral("resets"), rsts},
+            {QStringLiteral("unique_hosts"), hosts.size()},
+        });
+    }
+    digest.insert(QStringLiteral("timeline"), timeline);
+
+    // 5. ARP and ICMP summaries.
+    QJsonArray multiMacArp;
+    for (auto it = m_arpMacHistory.constBegin(); it != m_arpMacHistory.constEnd(); ++it) {
+        if (it.value().size() > 1) {
+            multiMacArp.append(QJsonObject{
+                {QStringLiteral("ip"), it.key()},
+                {QStringLiteral("macs"), QJsonArray::fromStringList(it.value().values())},
+            });
+        }
+    }
+    digest.insert(QStringLiteral("arp_summary"), QJsonObject{
+        {QStringLiteral("observed_ips"), m_arpMacHistory.size()},
+        {QStringLiteral("ip_mac_conflicts"), multiMacArp},
+    });
+
+    QJsonObject icmpSummary;
+    for (auto it = m_icmpTypeCounts.constBegin(); it != m_icmpTypeCounts.constEnd(); ++it)
+        icmpSummary.insert(it.key(), it.value());
+    digest.insert(QStringLiteral("icmp_summary"), icmpSummary);
+
+    // 6. Deterministic heuristic hints (supplementary signals for the LLM to corroborate or dismiss).
     QJsonArray anomalies;
     for (const AnomalyRecord &rec : m_anomalies) {
-        if (!rec.dismissed)
+        if (!rec.dismissed && !rec.aiDetected)
             anomalies.append(rec.toJson());
     }
     digest.insert(QStringLiteral("flagged_anomalies"), anomalies);

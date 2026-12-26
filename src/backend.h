@@ -48,9 +48,13 @@ class Backend : public QObject {
     Q_PROPERTY(QVariantList protocolBreakdown READ protocolBreakdown NOTIFY statsChanged)
     Q_PROPERTY(QVariantList topTalkers READ topTalkers NOTIFY statsChanged)
     Q_PROPERTY(QVariantList topDnsQueries READ topDnsQueries NOTIFY statsChanged)
+    Q_PROPERTY(int trackedFlowCount READ trackedFlowCount NOTIFY statsChanged)
+    Q_PROPERTY(int uniqueDomainCount READ uniqueDomainCount NOTIFY statsChanged)
+    Q_PROPERTY(int timelineBucketCount READ timelineBucketCount NOTIFY statsChanged)
 
     Q_PROPERTY(QVariantList visibleAnomalies READ visibleAnomalies NOTIFY anomaliesChanged)
     Q_PROPERTY(int activeAnomalyCount READ activeAnomalyCount NOTIFY anomaliesChanged)
+    Q_PROPERTY(int aiDiscoveredCount READ aiDiscoveredCount NOTIFY anomaliesChanged)
     Q_PROPERTY(int highCount READ highCount NOTIFY anomaliesChanged)
     Q_PROPERTY(int mediumCount READ mediumCount NOTIFY anomaliesChanged)
     Q_PROPERTY(int lowCount READ lowCount NOTIFY anomaliesChanged)
@@ -107,9 +111,13 @@ public:
     QVariantList protocolBreakdown() const { return m_engine.protocolBreakdown(); }
     QVariantList topTalkers() const { return m_engine.topTalkers(8); }
     QVariantList topDnsQueries() const { return m_engine.topDnsQueries(8); }
+    int trackedFlowCount() const { return m_engine.trackedFlowCount(); }
+    int uniqueDomainCount() const { return m_engine.uniqueDomainCount(); }
+    int timelineBucketCount() const { return m_engine.timelineBucketCount(); }
 
     QVariantList visibleAnomalies() const;
     int activeAnomalyCount() const { return m_engine.activeAnomalyCount(); }
+    int aiDiscoveredCount() const { return m_engine.aiDiscoveredCount(); }
     int highCount() const { return m_engine.countBySeverity(QStringLiteral("high")); }
     int mediumCount() const { return m_engine.countBySeverity(QStringLiteral("medium")); }
     int lowCount() const { return m_engine.countBySeverity(QStringLiteral("low")); }

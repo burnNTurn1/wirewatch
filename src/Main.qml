@@ -122,6 +122,7 @@ ApplicationWindow {
         if (type === "beaconing") return qsTr("Beaconing")
         if (type === "suspicious_port") return qsTr("High-risk port")
         if (type === "rst_storm") return qsTr("Reset storm")
+        if (type === "ai_finding") return qsTr("AI-discovered abnormality")
         return type
     }
 
@@ -561,7 +562,9 @@ ApplicationWindow {
 
                                                 Label {
                                                     Layout.fillWidth: true
-                                                    text: win.anomalyTypeLabel(modelData.type)
+                                                    text: modelData.aiDetected && modelData.title !== ""
+                                                        ? modelData.title
+                                                        : win.anomalyTypeLabel(modelData.type)
                                                     font.bold: true
                                                     font.pixelSize: 13
                                                     elide: Text.ElideRight
@@ -599,7 +602,15 @@ ApplicationWindow {
                                                 }
 
                                                 Label {
-                                                    visible: modelData.aiVerdict !== ""
+                                                    visible: modelData.aiDetected
+                                                    font.pixelSize: 11
+                                                    font.bold: true
+                                                    color: theme.accent
+                                                    text: "· " + qsTr("AI detected")
+                                                }
+
+                                                Label {
+                                                    visible: !modelData.aiDetected && modelData.aiVerdict !== ""
                                                     font.pixelSize: 11
                                                     font.bold: true
                                                     color: win.verdictColor(modelData.aiVerdict)
@@ -997,6 +1008,19 @@ ApplicationWindow {
                                                 }
                                             }
 
+                                            // Telemetry summary showing what the local LLM will inspect.
+                                            Label {
+                                                Layout.fillWidth: true
+                                                visible: backend.hasSessionData
+                                                font.pixelSize: 12
+                                                color: win.mutedColor
+                                                wrapMode: Text.Wrap
+                                                text: qsTr("Telemetry captured for local AI: %1 flows · %2 unique domains · %3 timeline windows")
+                                                    .arg(win.formatInteger(backend.trackedFlowCount))
+                                                    .arg(win.formatInteger(backend.uniqueDomainCount))
+                                                    .arg(win.formatInteger(backend.timelineBucketCount))
+                                            }
+
                                             // Idle explanation before first review.
                                             Label {
                                                 Layout.fillWidth: true
@@ -1005,7 +1029,7 @@ ApplicationWindow {
                                                 font.pixelSize: 13
                                                 color: win.mutedColor
                                                 text: backend.selectedModel !== ""
-                                                    ? qsTr("Records traffic first with zero LLM load, then feeds the session digest to %1 locally on 127.0.0.1.").arg(backend.selectedModel)
+                                                    ? qsTr("Records directional flows, rare DNS domains, and timeline windows with zero LLM load, then lets %1 discover abnormalities locally on 127.0.0.1.").arg(backend.selectedModel)
                                                     : qsTr("Deterministic packet detectors run locally in real time. Select a local Ollama model to add post-scan AI judgement.")
                                             }
                                         }
@@ -1237,6 +1261,23 @@ ApplicationWindow {
                                             }
                                         }
 
+                                        Rectangle {
+                                            visible: detailCol.rec.aiDetected === true
+                                            Layout.preferredWidth: aiBadgeLbl.implicitWidth + 14
+                                            Layout.preferredHeight: 24
+                                            radius: Math.min(4, theme.radius)
+                                            color: theme.accent
+
+                                            Label {
+                                                id: aiBadgeLbl
+                                                anchors.centerIn: parent
+                                                font.pixelSize: 11
+                                                font.bold: true
+                                                color: theme.accentForeground
+                                                text: qsTr("AI detected")
+                                            }
+                                        }
+
                                         Label {
                                             font.pixelSize: 12
                                             color: win.mutedColor
@@ -1268,7 +1309,9 @@ ApplicationWindow {
                                         font.pixelSize: 22
                                         font.bold: true
                                         wrapMode: Text.Wrap
-                                        text: win.anomalyTypeLabel(detailCol.rec.type || "")
+                                        text: detailCol.rec.aiDetected && (detailCol.rec.title || "") !== ""
+                                            ? detailCol.rec.title
+                                            : win.anomalyTypeLabel(detailCol.rec.type || "")
                                     }
 
                                     Label {

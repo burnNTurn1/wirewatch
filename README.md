@@ -4,7 +4,7 @@
 
 A local packet-level network traffic anomaly monitor for Omarchy with optional post-scan AI review through your local Ollama server (`127.0.0.1:11434`).
 
-Wirewatch records traffic on a chosen network interface (defaulting to a 2-hour window) using fast deterministic C++ / `libpcap` detectors with zero LLM overhead during capture. Once recording finishes — or whenever you press `A` — it feeds a compact digest of the recorded session into a local Ollama model (such as `qwen3.5:9b` or `qwen3.5:4b-gpu`) to separate normal desktop noise from genuine abnormalities.
+Wirewatch records rich behavioral telemetry on a chosen network interface (defaulting to a 2-hour window) with zero LLM overhead during capture: directional flows (bytes uploaded vs. downloaded), non-standard ports, rare/unique DNS domains, per-minute/5-minute timeline windows, ARP/ICMP summaries, and real-time deterministic heuristic hints. Once recording finishes — or whenever you press `A` — it feeds that complete structured telemetry digest into a local Ollama model (such as `qwen3.5:9b` or `qwen3.5:4b-gpu`, with a 32K context window) so the model can **independently discover subtle abnormalities** rules miss (slow exfiltration, rare DGA/dynamic-DNS domains, odd outbound ports, off-hours bursts) and promote them directly into the main Abnormalities list alongside triaging deterministic alerts.
 
 **Privacy first:** Wirewatch enforces a loopback-only endpoint check (`127.0.0.1` / `localhost` / `::1`) and never sends network traffic or digests off your machine.
 

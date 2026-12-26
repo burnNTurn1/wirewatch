@@ -96,8 +96,14 @@ Backend::Backend(QObject *parent, const QUrl &ollamaUrl, FilePicker *filePicker,
         for (const OllamaAnomalyVerdict &v : review.anomalyReviews)
             m_engine.applyAiReview(v.id, v.verdict, v.reason, v.recommendation);
 
+        // Promote abnormalities independently discovered by the local LLM directly
+        // into the main Abnormalities list, replacing any prior AI-discovered items.
+        m_engine.clearAiDiscoveredAnomalies();
         m_aiAdditionalFindings.clear();
-        for (const OllamaAdditionalFinding &f : review.additionalFindings) {
+        for (const OllamaDiscoveredAnomaly &f : review.discoveredAnomalies) {
+            m_engine.addAiDiscoveredAnomaly(
+                f.severity, f.verdict, f.title, f.reason, f.recommendation,
+                f.srcIp, f.dstIp, f.protocol, f.dstPort);
             m_aiAdditionalFindings.append(QVariantMap{
                 {QStringLiteral("title"), f.title},
                 {QStringLiteral("severity"), f.severity},
@@ -105,6 +111,7 @@ Backend::Backend(QObject *parent, const QUrl &ollamaUrl, FilePicker *filePicker,
             });
         }
 
+        clampSelection();
         emit anomaliesChanged();
         emit selectionChanged();
         emit aiChanged();

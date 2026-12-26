@@ -302,7 +302,7 @@ class FakeOllamaServer : public QObject {
 public:
     QTcpServer server;
     QByteArray tagsJson = R"({"models":[{"name":"qwen3:4b-gpu"},{"name":"qwen3.5:9b"}]})";
-    QByteArray chatJson = R"({"message":{"role":"assistant","content":"{\"overall_verdict\":\"suspicious\",\"confidence\":\"high\",\"summary\":\"Detected active port scanning and an ARP conflict on the local subnet.\",\"anomaly_reviews\":[{\"id\":\"A-001\",\"verdict\":\"malicious\",\"reason\":\"Sequential SYN probes across 18 ports indicate active reconnaissance.\",\"recommendation\":\"Block source host 198.51.100.42 at the firewall.\"}],\"additional_findings\":[{\"title\":\"Unusual outbound DNS entropy\",\"severity\":\"medium\",\"reason\":\"Repeated encoded labels to tunnel.example.test.\"}]}"}})";
+    QByteArray chatJson = R"({"message":{"role":"assistant","content":"{\"overall_verdict\":\"suspicious\",\"confidence\":\"high\",\"summary\":\"Detected active port scanning and an unexplained outbound upload on port 8888.\",\"anomaly_reviews\":[{\"id\":\"A-001\",\"verdict\":\"malicious\",\"reason\":\"Sequential SYN probes across 18 ports indicate active reconnaissance.\",\"recommendation\":\"Block source host 198.51.100.42 at the firewall.\"}],\"discovered_anomalies\":[{\"title\":\"Asymmetric upload to unknown port 8888\",\"severity\":\"high\",\"verdict\":\"suspicious\",\"src_ip\":\"192.0.2.15\",\"dst_ip\":\"203.0.113.88\",\"protocol\":\"TCP\",\"dst_port\":8888,\"reason\":\"Steady 120 KB outbound upload with minimal response on non-standard port 8888.\",\"recommendation\":\"Inspect which local process opened TCP port 8888 to 203.0.113.88.\"}]}"}})";
     QByteArray lastChatBody;
 
     bool start() {
@@ -485,6 +485,76 @@ private slots:
         const QJsonObject digest = engine.buildSessionDigest(7200);
         QCOMPARE(digest.value("planned_duration_seconds").toInt(), 7200);
         QVERIFY(digest.value("flagged_anomalies").toArray().size() >= 5);
+        QVERIFY(digest.value("top_flows").toArray().size() >= 1);
+        QVERIFY(digest.value("unusual_port_flows").toArray().size() >= 1);
+        QVERIFY(digest.value("rare_or_notable_dns").toArray().size() >= 1);
+        QVERIFY(digest.value("timeline").toArray().size() >= 1);
+    }
+
+    void sessionDigestCapturesSlowAsymmetricUploadAndRareDnsForLlm() {
+        AnomalyEngine engine;
+        engine.reset(QStringLiteral("eth0"), 1700000000000LL);
+
+        // Slow, steady 120 KB upload on non-standard port 8888 over 60s (never trips rate-spike rules).
+        PacketSummary syn;
+        syn.timestampMs = 1700000000000LL;
+        syn.wireLength = 64;
+        syn.protocol = QStringLiteral("TCP");
+        syn.srcIp = QStringLiteral("192.0.2.15");
+        syn.dstIp = QStringLiteral("203.0.113.88");
+        syn.srcPort = 51000;
+        syn.dstPort = 8888;
+        syn.tcpFlags = PacketSummary::TcpSyn;
+        engine.ingest(syn);
+
+        for (int i = 0; i < 100; ++i) {
+            PacketSummary out;
+            out.timestampMs = 1700000001000LL + i * 500;
+            out.wireLength = 1200;
+            out.protocol = QStringLiteral("TCP");
+            out.srcIp = QStringLiteral("192.0.2.15");
+            out.dstIp = QStringLiteral("203.0.113.88");
+            out.srcPort = 51000;
+            out.dstPort = 8888;
+            out.tcpFlags = PacketSummary::TcpAck;
+            engine.ingest(out);
+        }
+
+        // Frequent benign DNS vs one rare suspicious domain queried only once.
+        for (int i = 0; i < 25; ++i) {
+            PacketSummary common;
+            common.timestampMs = 1700000005000LL + i * 100;
+            common.wireLength = 80;
+            common.protocol = QStringLiteral("DNS");
+            common.srcIp = QStringLiteral("192.0.2.15");
+            common.dstIp = QStringLiteral("192.0.2.1");
+            common.dstPort = 53;
+            common.isDnsQuery = true;
+            common.dnsQuery = QStringLiteral("common%1.example.test").arg(i % 22);
+            engine.ingest(common);
+        }
+        PacketSummary rare;
+        rare.timestampMs = 1700000040000LL;
+        rare.wireLength = 90;
+        rare.protocol = QStringLiteral("DNS");
+        rare.srcIp = QStringLiteral("192.0.2.15");
+        rare.dstIp = QStringLiteral("192.0.2.1");
+        rare.dstPort = 53;
+        rare.isDnsQuery = true;
+        rare.dnsQuery = QStringLiteral("x9k2m7q4.drop.example.xyz");
+        engine.ingest(rare);
+
+        // No deterministic rules tripped, yet the digest hands both signals to the local LLM.
+        QCOMPARE(engine.activeAnomalyCount(), 0);
+        const QJsonObject digest = engine.buildSessionDigest(7200);
+        QCOMPARE(digest.value("asymmetric_upload_flows").toArray().size(), 1);
+        QCOMPARE(digest.value("unusual_port_flows").toArray().size(), 1);
+        bool foundRareDomain = false;
+        for (const QJsonValue &v : digest.value("rare_or_notable_dns").toArray()) {
+            if (v.toObject().value("domain").toString() == QStringLiteral("x9k2m7q4.drop.example.xyz"))
+                foundRareDomain = true;
+        }
+        QVERIFY(foundRareDomain);
     }
 
     void anomalyEngineFlagsTrafficSpikeAfterWarmup() {
@@ -562,12 +632,18 @@ private slots:
         QCOMPARE(backend.aiModelUsed(), QString("qwen3.5:9b"));
         QVERIFY(backend.aiSummary().contains("port scanning"));
         QCOMPARE(backend.aiAdditionalFindings().size(), 1);
-        QCOMPARE(backend.selectedAnomaly().value("aiVerdict").toString(), QString("malicious"));
+        // The AI-discovered abnormality is promoted directly into the main Abnormalities list.
+        QCOMPARE(backend.aiDiscoveredCount(), 1);
+        QCOMPARE(backend.activeAnomalyCount(), 2);
+        QCOMPARE(backend.visibleAnomalies().at(0).toMap().value("aiVerdict").toString(), QString("malicious"));
+        QCOMPARE(backend.visibleAnomalies().at(1).toMap().value("aiDetected").toBool(), true);
+        QCOMPARE(backend.visibleAnomalies().at(1).toMap().value("dstPort").toInt(), 8888);
 
-        // Verify the JSON sent to Ollama requested the local model with think=false.
+        // Verify the JSON sent to Ollama requested the local model with think=false and 32K num_ctx.
         const QJsonObject sent = QJsonDocument::fromJson(fake.lastChatBody).object();
         QCOMPARE(sent.value("model").toString(), QString("qwen3.5:9b"));
         QCOMPARE(sent.value("think").toBool(true), false);
+        QCOMPARE(sent.value("options").toObject().value("num_ctx").toInt(), 32768);
 
         // Export full report atomically and verify it contains both digest and local AI review.
         const QString reportPath = dir.filePath("report.json");
@@ -861,17 +937,18 @@ private slots:
         QCOMPARE(scanButton->property("contentItem").value<QQuickItem *>()->property("color").value<QColor>(),
                  theme.accentForeground());
 
-        // Keyboard shortcuts: A triggers local Ollama review.
+        // Keyboard shortcuts: A triggers local Ollama review (promotes AI-discovered abnormality too).
         QTest::keyClick(window, Qt::Key_A);
         QTRY_COMPARE(backend.aiVerdict(), QString("suspicious"));
+        QCOMPARE(backend.activeAnomalyCount(), 2);
 
         // Down selects anomaly & switches to detail tab; D dismisses; Ctrl+Z undoes.
         QTest::keyClick(window, Qt::Key_Down);
         QCOMPARE(window->property("detailTab").toInt(), 1);
         QTest::keyClick(window, Qt::Key_D);
-        QCOMPARE(backend.activeAnomalyCount(), 0);
-        QTest::keyClick(window, Qt::Key_Z, Qt::ControlModifier);
         QCOMPARE(backend.activeAnomalyCount(), 1);
+        QTest::keyClick(window, Qt::Key_Z, Qt::ControlModifier);
+        QCOMPARE(backend.activeAnomalyCount(), 2);
 
         // Tab toggles back to overview; ? opens shortcuts overlay; Escape closes it.
         QTest::keyClick(window, Qt::Key_Tab);
