@@ -110,9 +110,11 @@ void OllamaClient::refreshModels() {
         emit modelsRefreshed(false, {}, QStringLiteral("Blocked non-local Ollama endpoint."));
         return;
     }
-    if (m_tagsReply) {
-        m_tagsReply->abort();
-        m_tagsReply->deleteLater();
+    if (QNetworkReply *oldReply = m_tagsReply.data()) {
+        m_tagsReply.clear();
+        oldReply->disconnect(this);
+        oldReply->abort();
+        oldReply->deleteLater();
     }
 
     QUrl url = m_baseUrl;
@@ -244,10 +246,11 @@ void OllamaClient::analyzeSession(const QString &model, const QJsonObject &sessi
 }
 
 void OllamaClient::cancel() {
-    if (m_analysisReply) {
-        m_analysisReply->abort();
-        m_analysisReply->deleteLater();
+    if (QNetworkReply *reply = m_analysisReply.data()) {
         m_analysisReply.clear();
+        reply->disconnect(this);
+        reply->abort();
+        reply->deleteLater();
     }
 }
 

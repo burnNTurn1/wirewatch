@@ -653,6 +653,30 @@ private slots:
         QCOMPARE(saved.value("local_ai_review").toObject().value("model").toString(), QString("qwen3.5:9b"));
     }
 
+    void ollamaClientCancelInFlightDoesNotCrash() {
+        // Hold the socket open without replying so cancel() aborts an active QNetworkReply.
+        QTcpServer stallingServer;
+        QVERIFY(stallingServer.listen(QHostAddress::LocalHost, 0));
+        QList<QTcpSocket *> held;
+        connect(&stallingServer, &QTcpServer::newConnection, this, [&] {
+            while (QTcpSocket *s = stallingServer.nextPendingConnection())
+                held.append(s);
+        });
+
+        const QUrl url(QStringLiteral("http://127.0.0.1:%1").arg(stallingServer.serverPort()));
+        OllamaClient client(url);
+        client.refreshModels();
+        client.refreshModels(); // Re-entrant abort of in-flight tags request must not crash.
+
+        client.analyzeSession(QStringLiteral("qwen3.5:9b"), QJsonObject{{QStringLiteral("total_packets"), 10}});
+        QVERIFY(client.isBusy());
+        client.cancel(); // Must clear pointer safely even though abort() emits finished() synchronously.
+        QVERIFY(!client.isBusy());
+        QTest::qWait(50);
+
+        qDeleteAll(held);
+    }
+
     void backendLoadsPcapAndSupportsUndoRedo() {
         QTemporaryDir dir;
         const QString pcapPath = dir.filePath("sample.pcap");
