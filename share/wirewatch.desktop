@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Wirewatch
+Comment=Monitor network traffic for abnormalities with local AI review
+Comment[da]=Overvåg netværkstrafik for afvigelser med lokal AI-gennemgang
+Comment[ar]=راقب حركة الشبكة لاكتشاف الشذوذ مع مراجعة ذكاء اصطناعي محلي
+Exec=wirewatch %f
+Icon=wirewatch
+Terminal=false
+Categories=Network;System;Utility;
+Keywords=network;traffic;packet;anomaly;pcap;ollama;security;
+StartupWMClass=wirewatch
+MimeType=application/vnd.tcpdump.pcap;

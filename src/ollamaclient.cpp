@@ -1,0 +1,304 @@
+#include "ollamaclient.h"
+
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QNetworkRequest>
+#include <QRegularExpression>
+
+#include <algorithm>
+
+namespace {
+
+constexpr int TagsTimeoutMs = 3000;
+// 9B models reviewing a full 2-hour digest can take a while on CPU or shared VRAM.
+constexpr int AnalysisTimeoutMs = 300000;
+
+QString normalizeVerdict(const QString &raw, const QStringList &allowed, const QString &fallback) {
+    const QString lower = raw.trimmed().toLower();
+    return allowed.contains(lower) ? lower : fallback;
+}
+
+QJsonObject buildResponseSchema() {
+    auto prop = [](const QString &type, const QStringList &values = {}) {
+        QJsonObject o;
+        o.insert(QStringLiteral("type"), type);
+        if (!values.isEmpty())
+            o.insert(QStringLiteral("enum"), QJsonArray::fromStringList(values));
+        return o;
+    };
+
+    QJsonObject reviewItem;
+    reviewItem.insert(QStringLiteral("type"), QStringLiteral("object"));
+    reviewItem.insert(QStringLiteral("properties"), QJsonObject{
+        {QStringLiteral("id"), prop(QStringLiteral("string"))},
+        {QStringLiteral("verdict"), prop(QStringLiteral("string"), {QStringLiteral("benign"), QStringLiteral("suspicious"), QStringLiteral("malicious")})},
+        {QStringLiteral("reason"), prop(QStringLiteral("string"))},
+        {QStringLiteral("recommendation"), prop(QStringLiteral("string"))},
+    });
+    reviewItem.insert(QStringLiteral("required"), QJsonArray{
+        QStringLiteral("id"), QStringLiteral("verdict"), QStringLiteral("reason"), QStringLiteral("recommendation")
+    });
+
+    QJsonObject findingItem;
+    findingItem.insert(QStringLiteral("type"), QStringLiteral("object"));
+    findingItem.insert(QStringLiteral("properties"), QJsonObject{
+        {QStringLiteral("title"), prop(QStringLiteral("string"))},
+        {QStringLiteral("severity"), prop(QStringLiteral("string"), {QStringLiteral("high"), QStringLiteral("medium"), QStringLiteral("low")})},
+        {QStringLiteral("reason"), prop(QStringLiteral("string"))},
+    });
+    findingItem.insert(QStringLiteral("required"), QJsonArray{
+        QStringLiteral("title"), QStringLiteral("severity"), QStringLiteral("reason")
+    });
+
+    QJsonObject schema;
+    schema.insert(QStringLiteral("type"), QStringLiteral("object"));
+    schema.insert(QStringLiteral("properties"), QJsonObject{
+        {QStringLiteral("overall_verdict"), prop(QStringLiteral("string"), {QStringLiteral("normal"), QStringLiteral("suspicious"), QStringLiteral("high_risk")})},
+        {QStringLiteral("confidence"), prop(QStringLiteral("string"), {QStringLiteral("low"), QStringLiteral("medium"), QStringLiteral("high")})},
+        {QStringLiteral("summary"), prop(QStringLiteral("string"))},
+        {QStringLiteral("anomaly_reviews"), QJsonObject{{QStringLiteral("type"), QStringLiteral("array")}, {QStringLiteral("items"), reviewItem}}},
+        {QStringLiteral("additional_findings"), QJsonObject{{QStringLiteral("type"), QStringLiteral("array")}, {QStringLiteral("items"), findingItem}}},
+    });
+    schema.insert(QStringLiteral("required"), QJsonArray{
+        QStringLiteral("overall_verdict"), QStringLiteral("confidence"), QStringLiteral("summary"),
+        QStringLiteral("anomaly_reviews"), QStringLiteral("additional_findings")
+    });
+    return schema;
+}
+
+int modelPreferenceRank(const QString &name) {
+    if (name == QStringLiteral("qwen3.5:9b"))
+        return 0;
+    if (name.startsWith(QStringLiteral("qwen3.5:9b")))
+        return 1;
+    if (name.contains(QStringLiteral("qwen3.5")) && name.contains(QStringLiteral("9b")))
+        return 2;
+    if (name.startsWith(QStringLiteral("qwen3.5:4b")))
+        return 3;
+    if (name.contains(QStringLiteral("qwen3")))
+        return 4;
+    return 5;
+}
+
+} // namespace
+
+OllamaClient::OllamaClient(const QUrl &baseUrl, QObject *parent)
+    : QObject(parent), m_baseUrl(baseUrl) {}
+
+bool OllamaClient::isLocalEndpoint(const QUrl &url) {
+    if (!url.isValid())
+        return false;
+    const QString scheme = url.scheme().toLower();
+    if (scheme != QStringLiteral("http") && scheme != QStringLiteral("https"))
+        return false;
+    const QString host = url.host().toLower();
+    return host == QStringLiteral("127.0.0.1")
+        || host == QStringLiteral("localhost")
+        || host == QStringLiteral("::1");
+}
+
+void OllamaClient::refreshModels() {
+    if (!isLocalEndpoint(m_baseUrl)) {
+        emit modelsRefreshed(false, {}, QStringLiteral("Blocked non-local Ollama endpoint."));
+        return;
+    }
+    if (m_tagsReply) {
+        m_tagsReply->abort();
+        m_tagsReply->deleteLater();
+    }
+
+    QUrl url = m_baseUrl;
+    url.setPath(QStringLiteral("/api/tags"));
+    QNetworkRequest req(url);
+    req.setTransferTimeout(TagsTimeoutMs);
+    m_tagsReply = m_nam.get(req);
+
+    connect(m_tagsReply, &QNetworkReply::finished, this, [this, reply = m_tagsReply] {
+        if (!reply)
+            return;
+        reply->deleteLater();
+        if (m_tagsReply == reply)
+            m_tagsReply.clear();
+
+        if (reply->error() != QNetworkReply::NoError) {
+            emit modelsRefreshed(false, {}, reply->errorString());
+            return;
+        }
+
+        const QJsonDocument doc = QJsonDocument::fromJson(reply->readAll());
+        const QJsonArray modelsArray = doc.object().value(QStringLiteral("models")).toArray();
+        QStringList names;
+        for (const QJsonValue &val : modelsArray) {
+            const QString name = val.toObject().value(QStringLiteral("name")).toString();
+            if (!name.isEmpty())
+                names.append(name);
+        }
+        std::sort(names.begin(), names.end(), [](const QString &a, const QString &b) {
+            const int ra = modelPreferenceRank(a);
+            const int rb = modelPreferenceRank(b);
+            if (ra != rb)
+                return ra < rb;
+            return a < b;
+        });
+        emit modelsRefreshed(true, names, {});
+    });
+}
+
+void OllamaClient::analyzeSession(const QString &model, const QJsonObject &sessionDigest) {
+    if (!isLocalEndpoint(m_baseUrl)) {
+        emit analysisFailed(QStringLiteral("Refused to send network data to a non-local endpoint."));
+        return;
+    }
+    if (model.trimmed().isEmpty()) {
+        emit analysisFailed(QStringLiteral("No local Ollama model selected."));
+        return;
+    }
+
+    cancel();
+
+    const QString systemPrompt = QStringLiteral(
+        "You are a local network security analyst running offline on the user's machine. "
+        "Review the recorded packet capture digest and rule-flagged anomalies. "
+        "Distinguish normal desktop/LAN activity (such as browser QUIC, CDN bursts, mDNS, OS updates, NTP) "
+        "from genuine abnormalities (port scanning, SYN floods, ARP spoofing, DNS tunneling, beaconing, "
+        "lateral movement, suspicious ports, or unexpected spikes). "
+        "For every flagged anomaly ID in flagged_anomalies, include an entry in anomaly_reviews with a concise, "
+        "concrete explanation and actionable next step. If you spot subtle patterns in top_hosts or top_dns_queries "
+        "not covered by flagged_anomalies, list them in additional_findings. Respond ONLY with valid JSON matching the schema.");
+
+    const QString userPrompt = QStringLiteral("Recorded network capture digest:\n")
+        + QString::fromUtf8(QJsonDocument(sessionDigest).toJson(QJsonDocument::Compact));
+
+    QJsonObject payload;
+    payload.insert(QStringLiteral("model"), model);
+    payload.insert(QStringLiteral("stream"), false);
+    payload.insert(QStringLiteral("think"), false);
+    payload.insert(QStringLiteral("format"), buildResponseSchema());
+    payload.insert(QStringLiteral("options"), QJsonObject{{QStringLiteral("temperature"), 0.2}});
+    payload.insert(QStringLiteral("messages"), QJsonArray{
+        QJsonObject{{QStringLiteral("role"), QStringLiteral("system")}, {QStringLiteral("content"), systemPrompt}},
+        QJsonObject{{QStringLiteral("role"), QStringLiteral("user")}, {QStringLiteral("content"), userPrompt}},
+    });
+
+    QUrl url = m_baseUrl;
+    url.setPath(QStringLiteral("/api/chat"));
+    QNetworkRequest req(url);
+    req.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
+    req.setTransferTimeout(AnalysisTimeoutMs);
+
+    m_analysisReply = m_nam.post(req, QJsonDocument(payload).toJson(QJsonDocument::Compact));
+    connect(m_analysisReply, &QNetworkReply::finished, this, [this, reply = m_analysisReply, model] {
+        if (!reply)
+            return;
+        reply->deleteLater();
+        if (m_analysisReply == reply)
+            m_analysisReply.clear();
+
+        if (reply->error() == QNetworkReply::OperationCanceledError)
+            return;
+        if (reply->error() != QNetworkReply::NoError) {
+            emit analysisFailed(reply->errorString());
+            return;
+        }
+
+        const QByteArray raw = reply->readAll();
+        const QJsonDocument outer = QJsonDocument::fromJson(raw);
+        if (!outer.isObject()) {
+            emit analysisFailed(QStringLiteral("Unexpected response from local Ollama."));
+            return;
+        }
+        const QJsonObject outerObj = outer.object();
+        if (outerObj.contains(QStringLiteral("error"))) {
+            emit analysisFailed(outerObj.value(QStringLiteral("error")).toString());
+            return;
+        }
+        const QString content = outerObj.value(QStringLiteral("message")).toObject()
+            .value(QStringLiteral("content")).toString();
+
+        OllamaReview review;
+        QString parseErr;
+        if (!parseReviewJson(content, model, &review, &parseErr)) {
+            emit analysisFailed(parseErr);
+            return;
+        }
+        emit analysisFinished(review);
+    });
+}
+
+void OllamaClient::cancel() {
+    if (m_analysisReply) {
+        m_analysisReply->abort();
+        m_analysisReply->deleteLater();
+        m_analysisReply.clear();
+    }
+}
+
+bool OllamaClient::parseReviewJson(const QString &content, const QString &model, OllamaReview *out, QString *errorOut) {
+    if (!out)
+        return false;
+
+    QString cleaned = content.trimmed();
+    // Strip optional reasoning blocks or fenced markdown wrappers if a model emits them.
+    static const QRegularExpression thinkRe(QStringLiteral("<think>[\\s\\S]*?</think>"));
+    cleaned.remove(thinkRe);
+    cleaned = cleaned.trimmed();
+
+    const qsizetype firstBrace = cleaned.indexOf(QChar('{'));
+    const qsizetype lastBrace = cleaned.lastIndexOf(QChar('}'));
+    if (firstBrace < 0 || lastBrace <= firstBrace) {
+        if (errorOut)
+            *errorOut = QStringLiteral("Model reply did not contain JSON.");
+        return false;
+    }
+
+    QJsonParseError err{};
+    const QJsonDocument doc = QJsonDocument::fromJson(cleaned.mid(firstBrace, lastBrace - firstBrace + 1).toUtf8(), &err);
+    if (err.error != QJsonParseError::NoError || !doc.isObject()) {
+        if (errorOut)
+            *errorOut = QStringLiteral("Could not parse model JSON: ") + err.errorString();
+        return false;
+    }
+
+    const QJsonObject obj = doc.object();
+    OllamaReview r;
+    r.model = model;
+    r.overallVerdict = normalizeVerdict(
+        obj.value(QStringLiteral("overall_verdict")).toString(),
+        {QStringLiteral("normal"), QStringLiteral("suspicious"), QStringLiteral("high_risk")},
+        QStringLiteral("suspicious"));
+    r.confidence = normalizeVerdict(
+        obj.value(QStringLiteral("confidence")).toString(),
+        {QStringLiteral("low"), QStringLiteral("medium"), QStringLiteral("high")},
+        QStringLiteral("medium"));
+    r.summary = obj.value(QStringLiteral("summary")).toString().trimmed();
+
+    for (const QJsonValue &v : obj.value(QStringLiteral("anomaly_reviews")).toArray()) {
+        const QJsonObject item = v.toObject();
+        OllamaAnomalyVerdict av;
+        av.id = item.value(QStringLiteral("id")).toString().trimmed();
+        av.verdict = normalizeVerdict(
+            item.value(QStringLiteral("verdict")).toString(),
+            {QStringLiteral("benign"), QStringLiteral("suspicious"), QStringLiteral("malicious")},
+            QStringLiteral("suspicious"));
+        av.reason = item.value(QStringLiteral("reason")).toString().trimmed();
+        av.recommendation = item.value(QStringLiteral("recommendation")).toString().trimmed();
+        if (!av.id.isEmpty())
+            r.anomalyReviews.append(av);
+    }
+
+    for (const QJsonValue &v : obj.value(QStringLiteral("additional_findings")).toArray()) {
+        const QJsonObject item = v.toObject();
+        OllamaAdditionalFinding af;
+        af.title = item.value(QStringLiteral("title")).toString().trimmed();
+        af.severity = normalizeVerdict(
+            item.value(QStringLiteral("severity")).toString(),
+            {QStringLiteral("high"), QStringLiteral("medium"), QStringLiteral("low")},
+            QStringLiteral("low"));
+        af.reason = item.value(QStringLiteral("reason")).toString().trimmed();
+        if (!af.title.isEmpty())
+            r.additionalFindings.append(af);
+    }
+
+    *out = r;
+    return true;
+}
